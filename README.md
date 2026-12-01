@@ -41,7 +41,16 @@ STRIPE_PRICE_ID_ANNUAL=price_id
 STRIPE_SUCCESS_URL=https://your-app.example.com/billing/success
 STRIPE_CANCEL_URL=https://your-app.example.com/billing/cancel
 STRIPE_BILLING_PORTAL_RETURN_URL=https://your-app.example.com/settings/billing
+
+# RevenueCat (App Store / Play Store). See docs/SUBSCRIPTION_VERIFICATION.md.
+REVENUECAT_WEBHOOK_AUTH=long-random-value-also-set-as-the-webhook-authorization-header
+REVENUECAT_SECRET_API_KEY=sk_revenuecat_secret_api_key
+# Optional (defaults shown):
+# REVENUECAT_ENTITLEMENT_ID=pro
+# REVENUECAT_ACCEPT_SANDBOX=true
 ```
+
+Never put the RevenueCat secret key or the webhook value in the app.
 
 For Gmail SMTP, `SMTP_PASS` must be a Gmail App Password, not the normal account password.
 
@@ -331,7 +340,14 @@ If `stripe_customers` has rows but `stripe_subscriptions` is empty, checkout is 
 
 ## RevenueCat Setup
 
-After purchase, restore, and app launch, App Store/Play Store clients should sync RevenueCat state:
+The backend decides who has Pro; the app only asks. Full design, deployment and recovery plan:
+[docs/SUBSCRIPTION_VERIFICATION.md](docs/SUBSCRIPTION_VERIFICATION.md).
+
+- `POST /api/v1/revenuecat/webhook`: RevenueCat events, authenticated with `REVENUECAT_WEBHOOK_AUTH`.
+- `POST /api/v1/entitlements/revenuecat/sync`: after purchase, restore, and app launch. The body is only
+  `{ "action": "purchase" | "restore" | "status_check" }`; the backend verifies the **authenticated account** with
+  RevenueCat and ignores any status, expiry, transaction id or user id in the request. Answers `409` when the purchase is
+  linked to another account and `503` (retryable) when RevenueCat cannot be asked.
 
 ```http
 POST /api/v1/entitlements/revenuecat/sync

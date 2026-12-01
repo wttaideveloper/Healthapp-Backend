@@ -20,6 +20,8 @@ export const stripeSubscriptions = pgTable(
         latestInvoiceId: text("latest_invoice_id"),
         quantity: integer("quantity"),
         payloadJson: jsonb("payload_json"),
+        /** When the state in this row was last read from Stripe. Stops an older read overwriting a newer one. */
+        lastVerifiedAt: timestamp("last_verified_at", { withTimezone: true }),
         ...timestamps,
     },
     (table) => [

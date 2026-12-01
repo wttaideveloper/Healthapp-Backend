@@ -61,3 +61,14 @@ export class EntitlementOwnedByAnotherUserError extends AppError {
         });
     }
 }
+
+export class ServiceUnavailableError extends AppError {
+    constructor(code = "SERVICE_UNAVAILABLE", message = "Service temporarily unavailable", details?: unknown) {
+        super({
+            statusCode: 503,
+            code,
+            message,
+            details,
+        });
+    }
+}

@@ -102,38 +102,33 @@ Frontend unlock rule:
 
 ### `POST /api/v1/entitlements/revenuecat/sync`
 
-Use this after purchase, restore, and app launch/status checks in App Store builds.
+Use this after purchase, restore, and app launch/status checks in App Store builds. Authentication is required.
 
-Body:
+Body (the only thing the client says is what the person just did):
 
 ```json
-{
-  "platform": "ios",
-  "action": "restore",
-  "entitlementId": "pro",
-  "isActive": true,
-  "autoRenewing": true,
-  "expiryDate": "2026-06-07T00:00:00.000Z",
-  "productId": "pro_monthly",
-  "transactionId": "latest_tx_id",
-  "originalTransactionId": "original_tx_id",
-  "customerInfo": {}
-}
+{ "action": "purchase" }
 ```
+
+`action` is `purchase`, `restore` or `status_check`. Any other field (the old `isActive`, `expiryDate`, `productId`,
+transaction ids, `customerInfo`, a user id) is accepted from older app versions and **ignored**: the backend asks
+RevenueCat about the authenticated account and returns what RevenueCat confirms.
 
 Returns:
 
 ```json
 {
   "ok": true,
-  "data": {
-    "hasAccess": true,
-    "source": "individual_iap"
-  }
+  "data": { "hasAccess": true, "source": "individual_iap" },
+  "verification": { "result": "entitled", "verifiedAt": "2026-12-02T12:00:00.000Z" }
 }
 ```
 
-The real response includes the full entitlement shape shown above.
+`data` is the full entitlement shape shown above. `verification.result` is `entitled`, `claim_required` (a verified purchase
+nobody has claimed: use Restore Purchases) or `no_active_entitlement` (RevenueCat has not caught up, or there is none).
+`409 ENTITLEMENT_OWNED_BY_ANOTHER_USER` means the purchase belongs to another account; `503
+SUBSCRIPTION_VERIFICATION_UNAVAILABLE` means RevenueCat could not be asked and access was left exactly as it was.
+See [docs/SUBSCRIPTION_VERIFICATION.md](docs/SUBSCRIPTION_VERIFICATION.md).
 
 ## Platform Admin Workspace APIs
 

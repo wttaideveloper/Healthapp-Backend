@@ -1,12 +1,13 @@
-import { eq } from "drizzle-orm";
+import { eq, isNull, lte, or, sql } from "drizzle-orm";
 import { FastifyInstance } from "fastify";
 import Stripe from "stripe";
 import z from "zod";
 import { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 
 import { env } from "@config/env";
-import { BadRequestError, NotFoundError } from "@core/errors/http-errors";
+import { BadRequestError, ConflictError, NotFoundError } from "@core/errors/http-errors";
 import { billingEvents, stripeCustomers, stripeSubscriptions, users } from "@db/schema";
+import { getEntitlementState } from "@modules/entitlement/entitlement.service";
 
 const stripeCheckoutBodySchema = z.object({
     priceId: z.string().trim().min(1).max(255).optional(),
@@ -14,13 +15,21 @@ const stripeCheckoutBodySchema = z.object({
     cancelUrl: z.string().url().optional(),
 });
 
-const activeStripeStatuses = new Set(["active", "trialing"]);
-
 const stripePortalBodySchema = z.object({
     returnUrl: z.string().url().optional(),
 });
 
-function getStripeClient(): Stripe {
+/** Statuses that mean the customer is still being billed normally and will renew unless cancelled. */
+const RENEWING_STRIPE_STATUSES = new Set(["active", "trialing", "past_due"]);
+
+export type StripeRouteOptions = {
+    /** Tests inject a Stripe client; production builds one from STRIPE_SECRET_KEY. */
+    createStripe?: () => Stripe;
+    /** Defaults to STRIPE_WEBHOOK_SECRET. */
+    webhookSecret?: string | undefined;
+};
+
+function createDefaultStripeClient(): Stripe {
     if (!env.STRIPE_SECRET_KEY) {
         throw new BadRequestError("Stripe is not configured: missing STRIPE_SECRET_KEY");
     }
@@ -55,21 +64,10 @@ function resolvePortalReturnUrl(inputReturnUrl?: string): string {
     return returnUrl;
 }
 
-function computeStripeLicenseState(status: string, currentPeriodEnd: Date | null): {
-    providerStatus: string;
-    autoRenewing: boolean;
-    expiresAt: Date | null;
-} {
-    const isActiveByStatus = activeStripeStatuses.has(status);
-    const isNotExpired = !currentPeriodEnd || currentPeriodEnd.getTime() > Date.now();
-
-    return {
-        providerStatus: status,
-        autoRenewing: status !== "canceled",
-        expiresAt: currentPeriodEnd,
-    };
-}
-
+/**
+ * The customer <-> account binding is created here, server-side, for the AUTHENTICATED user, and is never changed by a
+ * webhook afterwards (see resolveStripeAccount). One customer per account, one account per customer: both are unique.
+ */
 async function getOrCreateStripeCustomerId(
     app: FastifyInstance,
     stripe: Stripe,
@@ -90,76 +88,334 @@ async function getOrCreateStripeCustomerId(
         return existingCustomer.stripeCustomerId;
     }
 
-    const customer = await stripe.customers.create({
-        email: user.email,
-        name: user.name,
-        metadata: {
-            userId: user.id,
-            provider: "stripe",
+    const customer = await stripe.customers.create(
+        {
+            email: user.email,
+            name: user.name,
+            metadata: {
+                userId: user.id,
+                provider: "stripe",
+            },
         },
-    });
+        // Two simultaneous requests for the same account get the same Stripe customer, not two.
+        { idempotencyKey: `healthage-customer-${user.id}` }
+    );
 
-    await app.db.insert(stripeCustomers).values({
-        userId: user.id,
-        stripeCustomerId: customer.id,
-    });
+    await app.db
+        .insert(stripeCustomers)
+        .values({ userId: user.id, stripeCustomerId: customer.id })
+        .onConflictDoNothing();
 
-    return customer.id;
+    // Whoever won the race, the stored binding is the one used.
+    const [bound] = await app.db
+        .select({ stripeCustomerId: stripeCustomers.stripeCustomerId })
+        .from(stripeCustomers)
+        .where(eq(stripeCustomers.userId, user.id))
+        .limit(1);
+    return bound?.stripeCustomerId ?? customer.id;
 }
 
-type SubscriptionUpsertInput = {
-    userId: string | null;
-    stripeCustomerId: string;
-    stripeSubscriptionId: string;
-    priceId: string | null;
-    status: string;
-    currentPeriodEnd: Date | null;
-    cancelAtPeriodEnd: boolean;
-    latestInvoiceId: string | null;
-    quantity: number | null;
-    payloadJson: Record<string, unknown>;
-};
+/* ------------------------------------------------------------------------------------------------------------- */
+/* Webhook                                                                                                        */
+/* ------------------------------------------------------------------------------------------------------------- */
 
-function normalizeStripeSubscription(subscription: Stripe.Subscription): SubscriptionUpsertInput | null {
-    const stripeCustomerId = typeof subscription.customer === "string" ? subscription.customer : subscription.customer?.id;
-    if (!stripeCustomerId) return null;
+const idOf = (value: string | { id: string } | null | undefined): string | null =>
+    typeof value === "string" ? value : (value?.id ?? null);
 
-    const userId = subscription.metadata?.userId ?? null;
+type RevokeReason = "refunded" | "disputed";
 
+/** What a webhook event means for a subscription, worked out BEFORE the database transaction opens (it calls Stripe). */
+type StripePlan =
+    | { kind: "ignore"; detail: string }
+    | {
+          kind: "subscription";
+          subscription: Stripe.Subscription;
+          /** When this state was read from Stripe. Orders it against other reads of the same subscription. */
+          verifiedAt: Date;
+          revoke: { reason: RevokeReason; invoiceId: string } | null;
+          /** Identity hints from the event, checked against the stored binding, never trusted on their own. */
+          hintedUserId: string | null;
+      };
+
+async function readSubscription(stripe: Stripe, subscriptionId: string): Promise<{ subscription: Stripe.Subscription; verifiedAt: Date }> {
+    // A fresh read, not the (possibly older) copy inside the event: this is what makes out-of-order delivery harmless.
+    const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+    return { subscription, verifiedAt: new Date() };
+}
+
+async function subscriptionForCharge(
+    stripe: Stripe,
+    charge: Stripe.Charge
+): Promise<{ subscriptionId: string; invoiceId: string } | null> {
+    const paymentIntentId = idOf(charge.payment_intent);
+    if (!paymentIntentId) return null;
+
+    const payments = await stripe.invoicePayments.list({
+        payment: { type: "payment_intent", payment_intent: paymentIntentId },
+        limit: 1,
+    });
+    const invoiceId = idOf(payments.data[0]?.invoice as string | { id: string } | undefined);
+    if (!invoiceId) return null;
+
+    const invoice = await stripe.invoices.retrieve(invoiceId);
+    const subscriptionId = idOf(invoice.parent?.subscription_details?.subscription as string | { id: string } | undefined);
+    return subscriptionId ? { subscriptionId, invoiceId } : null;
+}
+
+async function planStripeEvent(stripe: Stripe, event: Stripe.Event): Promise<StripePlan> {
+    switch (event.type) {
+        case "checkout.session.completed": {
+            const session = event.data.object as Stripe.Checkout.Session;
+            const subscriptionId = idOf(session.subscription as string | { id: string } | null);
+            // The session only announces that checkout ended. Access follows the SUBSCRIPTION's own status (an unpaid or
+            // not-yet-paid checkout leaves it incomplete, which grants nothing), read from Stripe just now.
+            if (session.mode !== "subscription" || !subscriptionId) return { kind: "ignore", detail: "not_a_subscription_checkout" };
+            const { subscription, verifiedAt } = await readSubscription(stripe, subscriptionId);
+            return {
+                kind: "subscription",
+                subscription,
+                verifiedAt,
+                revoke: null,
+                hintedUserId: session.client_reference_id ?? session.metadata?.userId ?? null,
+            };
+        }
+
+        case "customer.subscription.created":
+        case "customer.subscription.updated": {
+            const object = event.data.object as Stripe.Subscription;
+            const { subscription, verifiedAt } = await readSubscription(stripe, object.id);
+            return { kind: "subscription", subscription, verifiedAt, revoke: null, hintedUserId: subscription.metadata?.userId ?? null };
+        }
+
+        case "customer.subscription.deleted": {
+            // A deleted subscription never comes back; the event itself says everything there is to say.
+            const subscription = event.data.object as Stripe.Subscription;
+            return {
+                kind: "subscription",
+                subscription,
+                verifiedAt: new Date(event.created * 1000),
+                revoke: null,
+                hintedUserId: subscription.metadata?.userId ?? null,
+            };
+        }
+
+        case "invoice.paid":
+        case "invoice.payment_failed": {
+            const invoice = event.data.object as Stripe.Invoice;
+            const subscriptionId = idOf(invoice.parent?.subscription_details?.subscription as string | { id: string } | undefined);
+            if (!subscriptionId) return { kind: "ignore", detail: "invoice_without_subscription" };
+            const { subscription, verifiedAt } = await readSubscription(stripe, subscriptionId);
+            return { kind: "subscription", subscription, verifiedAt, revoke: null, hintedUserId: subscription.metadata?.userId ?? null };
+        }
+
+        case "charge.refunded":
+        case "charge.dispute.created": {
+            let charge: Stripe.Charge;
+            let reason: RevokeReason;
+            if (event.type === "charge.refunded") {
+                charge = event.data.object as Stripe.Charge;
+                // A partial refund is a goodwill gesture, not the end of the subscription.
+                if (!charge.refunded) return { kind: "ignore", detail: "partial_refund" };
+                reason = "refunded";
+            } else {
+                const dispute = event.data.object as Stripe.Dispute;
+                charge = typeof dispute.charge === "string" ? await stripe.charges.retrieve(dispute.charge) : dispute.charge;
+                reason = "disputed";
+            }
+
+            const target = await subscriptionForCharge(stripe, charge);
+            if (!target) return { kind: "ignore", detail: "charge_not_for_a_subscription" };
+            const { subscription, verifiedAt } = await readSubscription(stripe, target.subscriptionId);
+            return {
+                kind: "subscription",
+                subscription,
+                verifiedAt,
+                revoke: { reason, invoiceId: target.invoiceId },
+                hintedUserId: subscription.metadata?.userId ?? null,
+            };
+        }
+
+        default:
+            return { kind: "ignore", detail: "unhandled_type" };
+    }
+}
+
+type Tx = Parameters<Parameters<FastifyInstance["db"]["transaction"]>[0]>[0];
+
+/**
+ * Which account a Stripe customer belongs to: ONLY the binding created at checkout (stripe_customers). Metadata on the
+ * event is a hint that must agree with it. A subscription or customer is never moved to another account here.
+ */
+async function resolveStripeAccount(
+    tx: Tx,
+    stripeCustomerId: string,
+    hintedUserId: string | null
+): Promise<{ userId: string } | { conflict: string } | null> {
+    const [bound] = await tx
+        .select({ userId: stripeCustomers.userId })
+        .from(stripeCustomers)
+        .where(eq(stripeCustomers.stripeCustomerId, stripeCustomerId))
+        .limit(1);
+
+    if (bound) {
+        if (hintedUserId && hintedUserId !== bound.userId) return { conflict: "customer_bound_to_a_different_account" };
+        return { userId: bound.userId };
+    }
+
+    // No binding yet (should not happen: checkout creates it). Accept the hint only when it names a real account that
+    // does not already have a different Stripe customer.
+    if (!hintedUserId) return null;
+    const [account] = await tx.select({ id: users.id }).from(users).where(eq(users.id, hintedUserId)).limit(1);
+    if (!account) return null;
+    const [existing] = await tx
+        .select({ stripeCustomerId: stripeCustomers.stripeCustomerId })
+        .from(stripeCustomers)
+        .where(eq(stripeCustomers.userId, hintedUserId))
+        .limit(1);
+    if (existing) return { conflict: "account_has_a_different_customer" };
+
+    await tx.insert(stripeCustomers).values({ userId: hintedUserId, stripeCustomerId }).onConflictDoNothing();
+    return { userId: hintedUserId };
+}
+
+function subscriptionValues(subscription: Stripe.Subscription) {
+    const stripeCustomerId = idOf(subscription.customer as string | { id: string } | null);
     const firstItem = subscription.items?.data?.[0];
-    const priceId = firstItem?.price?.id ?? null;
-    const quantity = firstItem?.quantity ?? null;
-    const itemPeriodEnds = subscription.items?.data
-        ?.map((item) => item.current_period_end)
+    const itemPeriodEnds = (subscription.items?.data ?? [])
+        .map((item) => item.current_period_end)
         .filter((value): value is number => typeof value === "number");
-    const maxCurrentPeriodEnd = itemPeriodEnds && itemPeriodEnds.length > 0
-        ? Math.max(...itemPeriodEnds)
-        : null;
 
     return {
-        userId,
         stripeCustomerId,
-        stripeSubscriptionId: subscription.id,
-        priceId,
+        priceId: firstItem?.price?.id ?? null,
+        quantity: firstItem?.quantity ?? null,
         status: subscription.status,
-        currentPeriodEnd: maxCurrentPeriodEnd
-            ? new Date(maxCurrentPeriodEnd * 1000)
-            : null,
+        currentPeriodEnd: itemPeriodEnds.length > 0 ? new Date(Math.max(...itemPeriodEnds) * 1000) : null,
         cancelAtPeriodEnd: Boolean(subscription.cancel_at_period_end),
-        latestInvoiceId:
-            typeof subscription.latest_invoice === "string"
-                ? subscription.latest_invoice
-                : subscription.latest_invoice?.id ?? null,
-        quantity,
-        payloadJson: subscription as unknown as Record<string, unknown>,
+        // Still billed normally AND not set to end: "will renew". (It used to be "anything but canceled".)
+        autoRenewing: RENEWING_STRIPE_STATUSES.has(subscription.status) && !subscription.cancel_at_period_end,
+        latestInvoiceId: idOf(subscription.latest_invoice as string | { id: string } | null),
     };
 }
 
-export const stripeRoutes: FastifyPluginAsyncZod = async (app) => {
+type WebhookOutcome = { result: "processed" | "duplicate" | "ignored" | "stale" | "conflict"; detail: string | null };
+
+async function applyStripePlan(
+    app: FastifyInstance,
+    event: Stripe.Event,
+    plan: StripePlan
+): Promise<WebhookOutcome> {
+    return app.db.transaction(async (tx) => {
+        // Same transaction as the state change: committed together or not at all, so a failure is retried by Stripe.
+        const [recorded] = await tx
+            .insert(billingEvents)
+            .values({
+                provider: "stripe",
+                eventId: event.id,
+                eventType: event.type,
+                payloadJson: event as unknown as Record<string, unknown>,
+            })
+            .onConflictDoNothing()
+            .returning({ id: billingEvents.id });
+        if (!recorded) return { result: "duplicate", detail: null } satisfies WebhookOutcome;
+
+        const finish = async (result: WebhookOutcome["result"], detail: string | null, userId: string | null = null) => {
+            await tx.update(billingEvents).set({ status: result, detail, userId }).where(eq(billingEvents.id, recorded.id));
+            return { result, detail } satisfies WebhookOutcome;
+        };
+
+        if (plan.kind === "ignore") return finish("ignored", plan.detail);
+
+        const values = subscriptionValues(plan.subscription);
+        if (!values.stripeCustomerId) return finish("ignored", "subscription_without_customer");
+
+        // One subscription is handled by one transaction at a time.
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`stripe:${plan.subscription.id}`}, 0))`);
+
+        const account = await resolveStripeAccount(tx, values.stripeCustomerId, plan.hintedUserId);
+        if (!account) return finish("ignored", "no_account_for_customer");
+        if ("conflict" in account) {
+            app.log.warn({ eventId: event.id, eventType: event.type }, "Stripe event conflicts with the stored account binding");
+            return finish("conflict", account.conflict);
+        }
+
+        const [existing] = await tx
+            .select()
+            .from(stripeSubscriptions)
+            .where(eq(stripeSubscriptions.stripeSubscriptionId, plan.subscription.id))
+            .for("update");
+
+        // A subscription never changes hands.
+        if (existing && existing.userId !== account.userId) {
+            app.log.warn({ eventId: event.id, eventType: event.type }, "Stripe subscription belongs to a different account");
+            return finish("conflict", "subscription_belongs_to_a_different_account", existing.userId);
+        }
+        if (existing?.lastVerifiedAt && plan.verifiedAt.getTime() < existing.lastVerifiedAt.getTime()) {
+            return finish("stale", "older_than_stored_state", account.userId);
+        }
+
+        // A refund or dispute ends access for that payment's period even though the subscription itself lives on. It
+        // stays in force until Stripe reports a NEWER invoice (the next successful renewal), not a mere re-read.
+        const previousRevoked =
+            existing && ["refunded", "disputed"].includes(existing.providerStatus) && existing.latestInvoiceId === values.latestInvoiceId
+                ? existing.providerStatus
+                : null;
+        const providerStatus = plan.revoke && plan.revoke.invoiceId === values.latestInvoiceId
+            ? plan.revoke.reason
+            : (previousRevoked ?? values.status);
+
+        const now = new Date();
+        const row = {
+            userId: account.userId,
+            stripeCustomerId: values.stripeCustomerId,
+            stripeSubscriptionId: plan.subscription.id,
+            priceId: values.priceId,
+            status: values.status,
+            currentPeriodEnd: values.currentPeriodEnd,
+            cancelAtPeriodEnd: values.cancelAtPeriodEnd,
+            providerStatus,
+            autoRenewing: values.autoRenewing && !["refunded", "disputed"].includes(providerStatus),
+            latestInvoiceId: values.latestInvoiceId,
+            quantity: values.quantity,
+            payloadJson: plan.subscription as unknown as Record<string, unknown>,
+            lastVerifiedAt: plan.verifiedAt,
+        };
+
+        await tx
+            .insert(stripeSubscriptions)
+            .values(row)
+            .onConflictDoUpdate({
+                target: stripeSubscriptions.stripeSubscriptionId,
+                // userId and the customer are deliberately NOT updated: they are fixed when the row is created.
+                set: {
+                    priceId: row.priceId,
+                    status: row.status,
+                    currentPeriodEnd: row.currentPeriodEnd,
+                    cancelAtPeriodEnd: row.cancelAtPeriodEnd,
+                    providerStatus: row.providerStatus,
+                    autoRenewing: row.autoRenewing,
+                    latestInvoiceId: row.latestInvoiceId,
+                    quantity: row.quantity,
+                    payloadJson: row.payloadJson,
+                    lastVerifiedAt: row.lastVerifiedAt,
+                    updatedAt: now,
+                },
+                setWhere: or(isNull(stripeSubscriptions.lastVerifiedAt), lte(stripeSubscriptions.lastVerifiedAt, plan.verifiedAt)),
+            });
+
+        return finish("processed", plan.revoke ? plan.revoke.reason : null, account.userId);
+    });
+}
+
+export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (app, options) => {
+    const createStripe = options.createStripe ?? createDefaultStripeClient;
+    const webhookSecret = "webhookSecret" in options ? options.webhookSecret : env.STRIPE_WEBHOOK_SECRET;
+
     app.post(
         "/checkout",
         {
             preHandler: app.authenticate,
+            config: { rateLimit: { max: 20, timeWindow: "1 minute" } },
             schema: {
                 summary: "Create Stripe Checkout session",
                 body: stripeCheckoutBodySchema,
@@ -172,9 +428,17 @@ export const stripeRoutes: FastifyPluginAsyncZod = async (app) => {
             },
         },
         async (req) => {
-            const stripe = getStripeClient();
+            const stripe = createStripe();
 
+            // Identity comes from the access token only. A guest cannot reach this handler (app.authenticate).
             const userId = req.authUser!.sub;
+
+            // Never charge someone who already has an individual subscription: that is how people end up paying twice.
+            const current = await getEntitlementState(app, userId);
+            if (current.hasAccess && current.source !== "workspace") {
+                throw new ConflictError("You already have an active subscription.", { code: "ALREADY_SUBSCRIBED" });
+            }
+
             const stripeCustomerId = await getOrCreateStripeCustomerId(app, stripe, userId);
             const priceId = req.body.priceId ?? env.STRIPE_PRICE_ID_ANNUAL;
             const { successUrl, cancelUrl } = resolveCheckoutUrls(req.body.successUrl, req.body.cancelUrl);
@@ -182,10 +446,15 @@ export const stripeRoutes: FastifyPluginAsyncZod = async (app) => {
             if (!priceId) {
                 throw new BadRequestError("Missing Stripe price id. Provide priceId or set STRIPE_PRICE_ID_ANNUAL");
             }
+            // The price is configured on the server. A client may not pick another one from the Stripe account.
+            if (env.STRIPE_PRICE_ID_ANNUAL && priceId !== env.STRIPE_PRICE_ID_ANNUAL) {
+                throw new BadRequestError("Unknown price");
+            }
 
             const session = await stripe.checkout.sessions.create({
                 mode: "subscription",
                 customer: stripeCustomerId,
+                client_reference_id: userId,
                 line_items: [{ price: priceId, quantity: 1 }],
                 success_url: successUrl,
                 cancel_url: cancelUrl,
@@ -218,6 +487,7 @@ export const stripeRoutes: FastifyPluginAsyncZod = async (app) => {
         "/portal",
         {
             preHandler: app.authenticate,
+            config: { rateLimit: { max: 20, timeWindow: "1 minute" } },
             schema: {
                 summary: "Create Stripe Billing Portal session",
                 body: stripePortalBodySchema,
@@ -230,7 +500,7 @@ export const stripeRoutes: FastifyPluginAsyncZod = async (app) => {
             },
         },
         async (req) => {
-            const stripe = getStripeClient();
+            const stripe = createStripe();
 
             const userId = req.authUser!.sub;
             const stripeCustomerId = await getOrCreateStripeCustomerId(app, stripe, userId);
@@ -264,11 +534,11 @@ export const stripeRoutes: FastifyPluginAsyncZod = async (app) => {
             },
         },
         async (req) => {
-            if (!env.STRIPE_WEBHOOK_SECRET) {
+            if (!webhookSecret) {
                 throw new BadRequestError("Stripe is not configured: missing STRIPE_WEBHOOK_SECRET");
             }
 
-            const stripe = getStripeClient();
+            const stripe = createStripe();
             const signature = req.headers["stripe-signature"];
             if (!signature || typeof signature !== "string") {
                 throw new BadRequestError("Missing stripe-signature header");
@@ -281,167 +551,21 @@ export const stripeRoutes: FastifyPluginAsyncZod = async (app) => {
 
             let event: Stripe.Event;
             try {
-                event = stripe.webhooks.constructEvent(rawBody, signature, env.STRIPE_WEBHOOK_SECRET);
+                event = stripe.webhooks.constructEvent(rawBody, signature, webhookSecret);
             } catch (error) {
                 req.log.warn({ err: error }, "Invalid Stripe webhook signature");
                 throw new BadRequestError("Invalid Stripe webhook signature");
             }
 
-            const duplicate = await app.db.transaction(async (tx) => {
-                const [insertedEvent] = await tx
-                    .insert(billingEvents)
-                    .values({
-                        provider: "stripe",
-                        eventId: event.id,
-                        eventType: event.type,
-                        payloadJson: event as unknown as Record<string, unknown>,
-                    })
-                    .onConflictDoNothing()
-                    .returning({ id: billingEvents.id });
+            // Anything that needs Stripe is fetched first, outside the transaction. If Stripe is unreachable this throws,
+            // the answer is a 5xx and Stripe retries; nothing has been recorded as handled.
+            const plan = await planStripeEvent(stripe, event);
+            const outcome = await applyStripePlan(app, event, plan);
 
-                if (!insertedEvent) {
-                    return true;
-                }
-
-                const applySubscriptionUpdate = async (subscription: Stripe.Subscription) => {
-                    const normalized = normalizeStripeSubscription(subscription);
-                    if (!normalized) {
-                        req.log.warn({ subscriptionId: subscription.id }, "Skipping Stripe subscription update: missing mapping metadata");
-                        return;
-                    }
-
-                    let resolvedUserId = normalized.userId;
-                    if (!resolvedUserId) {
-                        // Some Stripe subscription events arrive without copied metadata; customer mapping is the durable fallback.
-                        const [mappedCustomer] = await tx
-                            .select({ userId: stripeCustomers.userId })
-                            .from(stripeCustomers)
-                            .where(eq(stripeCustomers.stripeCustomerId, normalized.stripeCustomerId))
-                            .limit(1);
-                        resolvedUserId = mappedCustomer?.userId ?? null;
-                    }
-
-                    if (!resolvedUserId) {
-                        req.log.warn(
-                            { subscriptionId: subscription.id, stripeCustomerId: normalized.stripeCustomerId },
-                            "Skipping Stripe subscription update: unable to resolve user mapping"
-                        );
-                        return;
-                    }
-
-                    await tx
-                        .insert(stripeCustomers)
-                        .values({
-                            userId: resolvedUserId,
-                            stripeCustomerId: normalized.stripeCustomerId,
-                        })
-                        .onConflictDoUpdate({
-                            target: stripeCustomers.userId,
-                            set: {
-                                stripeCustomerId: normalized.stripeCustomerId,
-                                updatedAt: new Date(),
-                            },
-                        });
-
-                    const state = computeStripeLicenseState(normalized.status, normalized.currentPeriodEnd);
-                    const now = new Date();
-
-                    await tx
-                        .insert(stripeSubscriptions)
-                        .values({
-                            userId: resolvedUserId,
-                            stripeCustomerId: normalized.stripeCustomerId,
-                            stripeSubscriptionId: normalized.stripeSubscriptionId,
-                            priceId: normalized.priceId,
-                            status: normalized.status,
-                            currentPeriodEnd: normalized.currentPeriodEnd,
-                            cancelAtPeriodEnd: normalized.cancelAtPeriodEnd,
-                            providerStatus: state.providerStatus,
-                            autoRenewing: state.autoRenewing,
-                            latestInvoiceId: normalized.latestInvoiceId,
-                            quantity: normalized.quantity,
-                            payloadJson: normalized.payloadJson,
-                        })
-                        .onConflictDoUpdate({
-                            target: stripeSubscriptions.stripeSubscriptionId,
-                            set: {
-                                userId: resolvedUserId,
-                                stripeCustomerId: normalized.stripeCustomerId,
-                                priceId: normalized.priceId,
-                                status: normalized.status,
-                                currentPeriodEnd: normalized.currentPeriodEnd,
-                                cancelAtPeriodEnd: normalized.cancelAtPeriodEnd,
-                                providerStatus: state.providerStatus,
-                                autoRenewing: state.autoRenewing,
-                                latestInvoiceId: normalized.latestInvoiceId,
-                                quantity: normalized.quantity,
-                                payloadJson: normalized.payloadJson,
-                                updatedAt: now,
-                            },
-                        });
-                };
-
-                const resolveAndApplySubscription = async (subscriptionId: string) => {
-                    const subscription = await stripe.subscriptions.retrieve(subscriptionId);
-                    await applySubscriptionUpdate(subscription);
-                };
-
-                switch (event.type) {
-                    case "checkout.session.completed": {
-                        const session = event.data.object as Stripe.Checkout.Session;
-                        const userIdFromMetadata = session.metadata?.userId;
-                        const customerId = typeof session.customer === "string" ? session.customer : null;
-                        if (userIdFromMetadata && customerId) {
-                            await tx
-                                .insert(stripeCustomers)
-                                .values({
-                                    userId: userIdFromMetadata,
-                                    stripeCustomerId: customerId,
-                                })
-                                .onConflictDoUpdate({
-                                    target: stripeCustomers.userId,
-                                    set: {
-                                        stripeCustomerId: customerId,
-                                        updatedAt: new Date(),
-                                    },
-                                });
-                        }
-
-                        if (typeof session.subscription === "string") {
-                            await resolveAndApplySubscription(session.subscription);
-                        }
-                        break;
-                    }
-
-                    case "customer.subscription.created":
-                    case "customer.subscription.updated":
-                    case "customer.subscription.deleted": {
-                        const subscription = event.data.object as Stripe.Subscription;
-                        await applySubscriptionUpdate(subscription);
-                        break;
-                    }
-
-                    case "invoice.paid":
-                    case "invoice.payment_failed": {
-                        const invoice = event.data.object as Stripe.Invoice;
-                        const invoiceSubscription =
-                            invoice.parent?.subscription_details?.subscription;
-                        if (typeof invoiceSubscription === "string") {
-                            await resolveAndApplySubscription(invoiceSubscription);
-                        }
-                        break;
-                    }
-
-                    default:
-                        break;
-                }
-
-                return false;
-            });
-
-            if (duplicate) {
-                req.log.info({ eventId: event.id, eventType: event.type }, "Ignoring duplicate Stripe event");
-            }
+            req.log.info(
+                { eventId: event.id, eventType: event.type, result: outcome.result, detail: outcome.detail },
+                "Stripe webhook handled"
+            );
 
             return {
                 ok: true as const,

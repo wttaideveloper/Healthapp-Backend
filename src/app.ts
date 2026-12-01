@@ -13,10 +13,12 @@ import { dbLivePlugin } from "@plugins/db-live.plugin";
 import { dbPlugin } from "@plugins/db.plugin";
 import { authPlugin } from "@plugins/auth.plugin";
 import { shopifyEmailOutboxPlugin } from "@plugins/shopify-email-outbox.plugin";
+import { revenueCatPlugin } from "@plugins/revenuecat.plugin";
 import { healthRoutes } from "./modules/health/health.route";
 import { authRoutes } from "./modules/auth/auth.route";
 import { entitlementRoutes } from "./modules/entitlement/entitlement.route";
 import { stripeRoutes } from "./modules/stripe/stripe.route";
+import { revenueCatWebhookRoutes } from "./modules/revenuecat/revenuecat.webhook.route";
 import { adminUserRoutes } from "./modules/admin/admin-user.route";
 import { adminWorkspaceRoutes } from "./modules/admin/admin-workspace.route";
 import { auditRoutes } from "./modules/audit/audit.route";
@@ -110,6 +112,7 @@ export async function buildApp(): Promise<FastifyInstance> {
             const path = req.url.split("?")[0];
             return (
                 path === "/api/v1/stripe/webhook" ||
+                path === "/api/v1/revenuecat/webhook" ||
                 path === "/api/v1/shopify/webhook" ||
                 path === "/shopify/webhooks/order-paid" ||
                 path.startsWith("/api/v1/health")
@@ -138,6 +141,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     await app.register(dbLivePlugin);        // app.isDbLive
     await app.register(shopifyEmailOutboxPlugin); // purchase email retries + crash recovery (after db, so it closes before it)
     await app.register(authPlugin);
+    await app.register(revenueCatPlugin);    // app.revenueCat (server-side purchase verification)
     await app.register(errorHandlerPlugin);   // custom error handler
 
     /* ---------------- PUBLIC LEGAL PAGES ---------------- */
@@ -153,6 +157,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     typedApp.register(entitlementRoutes, { prefix: "/api/v1/entitlements" });
     typedApp.register(workspaceRoutes, { prefix: "/api/v1/workspaces" });
     typedApp.register(stripeRoutes, { prefix: "/api/v1/stripe" });
+    typedApp.register(revenueCatWebhookRoutes, { prefix: "/api/v1/revenuecat" });
     typedApp.register(shopifyRoutes, { prefix: "/api/v1/shopify" });
     typedApp.register(shopifyOrderPaidWebhookRoutes, { prefix: "/shopify/webhooks" });
     typedApp.register(adminUserRoutes, { prefix: "/api/v1/admin" });

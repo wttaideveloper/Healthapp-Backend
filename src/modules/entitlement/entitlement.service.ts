@@ -1,7 +1,8 @@
-import { and, desc, eq, gt, isNull, or } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { FastifyInstance } from "fastify";
 
-import { revenuecatSubscriptions, storeEntitlements, stripeSubscriptions, users, workspaceMembers, workspaces } from "@db/schema";
+import { storeEntitlements, stripeSubscriptions, users, workspaceMembers, workspaces } from "@db/schema";
+import { effectiveStatus, hasStoreAccess, paidThrough } from "@modules/revenuecat/revenuecat.model";
 import { isWorkspaceAccessActive } from "@modules/workspace/workspace.util";
 import { AUDIT_ACTIONS, AUDIT_TARGETS, recordAuditEvent } from "@modules/audit/audit.service";
 
@@ -26,20 +27,29 @@ export type EntitlementState = {
         provider: "revenuecat" | "stripe";
         productId: string | null;
         status: string | null;
+        /**
+         * true: the access comes from state the provider itself confirmed (webhook or server-side read).
+         * false: a legacy record reported by the app before verification existed, honoured until its own end date.
+         */
+        verified: boolean;
     } | null;
 };
 
-function isStripeSubscriptionActive(status: string, expiresAt: Date | null): boolean {
-    const activeStatuses = new Set(["active", "trialing"]);
-    if (!activeStatuses.has(status)) return false;
-    if (!expiresAt) return true;
-    return expiresAt.getTime() > Date.now();
-}
+/** Stripe statuses that mean "paid up". past_due / unpaid / incomplete / canceled grant nothing. */
+const STRIPE_ACCESS_STATUSES = new Set(["active", "trialing"]);
+/** Set on a Stripe row when its latest invoice was refunded or disputed: access ends even though the subscription lives on. */
+const STRIPE_REVOKED_PROVIDER_STATUSES = new Set(["refunded", "disputed"]);
 
-function isStoreEntitlementActive(isActive: boolean, expiresAt: Date | null): boolean {
-    if (!isActive) return false;
+export function isStripeSubscriptionActive(
+    status: string,
+    expiresAt: Date | null,
+    providerStatus: string | null = null,
+    now: Date = new Date()
+): boolean {
+    if (!STRIPE_ACCESS_STATUSES.has(status)) return false;
+    if (providerStatus && STRIPE_REVOKED_PROVIDER_STATUSES.has(providerStatus)) return false;
     if (!expiresAt) return true;
-    return expiresAt.getTime() > Date.now();
+    return expiresAt.getTime() > now.getTime();
 }
 
 export async function linkWorkspaceMembershipsForUser(
@@ -192,54 +202,42 @@ export async function getEntitlementState(app: FastifyInstance, userId: string):
         };
     }
 
-    // Individual access can come from App Store/Play Store via RevenueCat or standalone/web via Stripe.
-    const [storeEntitlement, stripeSubscription, revenuecatSubscription] = await Promise.all([
-        app.db
-            .select()
-            .from(storeEntitlements)
-            .where(
-                and(
-                    eq(storeEntitlements.ownerUserId, userId),
-                    eq(storeEntitlements.isActive, true),
-                    or(isNull(storeEntitlements.expiresAt), gt(storeEntitlements.expiresAt, now))
-                )
-            )
-            .orderBy(desc(storeEntitlements.expiresAt), desc(storeEntitlements.updatedAt))
-            .limit(1)
-            .then((rows) => rows[0] ?? null),
-        app.db
-            .select()
-            .from(stripeSubscriptions)
-            .where(eq(stripeSubscriptions.userId, userId))
-            .orderBy(desc(stripeSubscriptions.updatedAt))
-            .limit(1)
-            .then((rows) => rows[0] ?? null),
-        app.db
-            .select()
-            .from(revenuecatSubscriptions)
-            .where(eq(revenuecatSubscriptions.userId, userId))
-            .orderBy(desc(revenuecatSubscriptions.updatedAt))
-            .limit(1)
-            .then((rows) => rows[0] ?? null),
+    // Individual access comes from App Store / Play Store (verified through RevenueCat) or from Stripe. Every purchase the
+    // account owns is considered: an old ended purchase must never hide a current one.
+    const [storeRows, stripeRows] = await Promise.all([
+        app.db.select().from(storeEntitlements).where(eq(storeEntitlements.ownerUserId, userId)),
+        app.db.select().from(stripeSubscriptions).where(eq(stripeSubscriptions.userId, userId)),
     ]);
 
-    if (storeEntitlement && isStoreEntitlementActive(storeEntitlement.isActive, storeEntitlement.expiresAt)) {
+    const latestEnd = (date: Date | null): number => (date ? date.getTime() : Number.POSITIVE_INFINITY);
+
+    const storeEntitlement = storeRows
+        .filter((row) => hasStoreAccess(row, now))
+        .sort((left, right) => latestEnd(paidThrough(right)) - latestEnd(paidThrough(left)))[0];
+
+    if (storeEntitlement) {
+        const storeStatus = effectiveStatus(storeEntitlement, now);
         return {
             hasAccess: true,
             source: "individual_iap",
-            expiresAt: storeEntitlement.expiresAt?.toISOString() ?? null,
-            providerStatus: storeEntitlement.status,
-            autoRenewing: revenuecatSubscription?.autoRenewing ?? null,
+            expiresAt: paidThrough(storeEntitlement)?.toISOString() ?? null,
+            providerStatus: storeStatus,
+            autoRenewing: storeEntitlement.autoRenewing,
             workspace: null,
             individual: {
                 provider: "revenuecat",
                 productId: storeEntitlement.productId,
-                status: storeEntitlement.status,
+                status: storeStatus,
+                verified: storeEntitlement.lastVerifiedAt !== null,
             },
         };
     }
 
-    if (stripeSubscription && isStripeSubscriptionActive(stripeSubscription.status, stripeSubscription.currentPeriodEnd)) {
+    const stripeSubscription = stripeRows
+        .filter((row) => isStripeSubscriptionActive(row.status, row.currentPeriodEnd, row.providerStatus, now))
+        .sort((left, right) => latestEnd(right.currentPeriodEnd) - latestEnd(left.currentPeriodEnd))[0];
+
+    if (stripeSubscription) {
         return {
             hasAccess: true,
             source: "individual_stripe",
@@ -251,6 +249,7 @@ export async function getEntitlementState(app: FastifyInstance, userId: string):
                 provider: "stripe",
                 productId: stripeSubscription.priceId,
                 status: stripeSubscription.status,
+                verified: true,
             },
         };
     }

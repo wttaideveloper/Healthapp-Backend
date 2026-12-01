@@ -78,6 +78,13 @@
       "when": 1795392000000,
       "tag": "0011_health_report_cloud_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796169600000,
+      "tag": "0012_subscription_verification",
+      "breakpoints": true
     }
   ]
 }

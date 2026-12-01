@@ -1,0 +1,455 @@
+/**
+ * Test support for the subscription verification tests. Test-only (the `.test-env.ts` suffix keeps it out of the build).
+ *
+ * A real in-memory Postgres (PGlite) with the project's own migrations, the REAL JWT authentication plugin, the real
+ * entitlement / RevenueCat webhook / Stripe routes, and a controllable fake RevenueCat. Nothing here touches a real
+ * database or a real payment provider, and no network call is made.
+ */
+import "../shopify/shopify.test-env";
+
+import { randomUUID } from "node:crypto";
+
+import Fastify, { type FastifyInstance } from "fastify";
+import fastifyRawBody from "fastify-raw-body";
+import { serializerCompiler, validatorCompiler } from "fastify-type-provider-zod";
+import Stripe from "stripe";
+
+import { authPlugin } from "@plugins/auth.plugin";
+import { errorHandlerPlugin } from "@plugins/error-handler.plugin";
+import { createTestDatabase, type TestDatabase } from "../shopify/shopify.pglite.test-env";
+import { entitlementRoutes } from "../entitlement/entitlement.route";
+import { stripeRoutes } from "../stripe/stripe.route";
+import {
+    normalizeSubscriber,
+    RevenueCatUnavailableError,
+    subscriberResponseSchema,
+    type RevenueCatVerifier,
+    type VerifiedSubscriber,
+} from "./revenuecat.api";
+import { revenueCatWebhookRoutes } from "./revenuecat.webhook.route";
+
+export const WEBHOOK_AUTH = "test-revenuecat-webhook-authorization-value";
+export const RC_SECRET_KEY = "sk_test_revenuecat_secret_key_should_never_be_logged";
+export const STRIPE_WEBHOOK_SECRET = "whsec_test_stripe_webhook_secret";
+export const PRO_PRODUCT = "healthage_pro_annual";
+
+export const DAY = 24 * 60 * 60 * 1000;
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* RevenueCat fakes                                                                                               */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+export type RcSubscriberInput = {
+    productId?: string;
+    store?: string;
+    storeTransactionId?: string | number | null;
+    expiresInMs?: number;
+    periodType?: string;
+    unsubscribed?: boolean;
+    billingIssue?: boolean;
+    graceInMs?: number | null;
+    refunded?: boolean;
+    sandbox?: boolean;
+    originalAppUserId?: string;
+    requestDateMs?: number;
+    /** Leave the "pro" entitlement out entirely (nothing bought, or RevenueCat has not caught up). */
+    noEntitlement?: boolean;
+};
+
+/** A RevenueCat v1 "Get or Create Subscriber" response, built the way RevenueCat documents it. */
+export function rcSubscriberResponse(input: RcSubscriberInput = {}): Record<string, unknown> {
+    const requestDateMs = input.requestDateMs ?? Date.now();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const productId = input.productId ?? PRO_PRODUCT;
+    const expires = requestDateMs + (input.expiresInMs ?? 30 * DAY);
+
+    const subscriber: Record<string, unknown> = {
+        original_app_user_id: input.originalAppUserId ?? "ignored",
+        entitlements: {},
+        subscriptions: {},
+    };
+
+    if (!input.noEntitlement) {
+        subscriber.entitlements = {
+            pro: { expires_date: iso(expires), product_identifier: productId, purchase_date: iso(requestDateMs - DAY) },
+        };
+        subscriber.subscriptions = {
+            [productId]: {
+                store: input.store ?? "app_store",
+                store_transaction_id: input.storeTransactionId === undefined ? "1000000111" : input.storeTransactionId,
+                expires_date: iso(expires),
+                purchase_date: iso(requestDateMs - DAY),
+                original_purchase_date: iso(requestDateMs - DAY),
+                period_type: input.periodType ?? "normal",
+                is_sandbox: input.sandbox ?? false,
+                unsubscribe_detected_at: input.unsubscribed ? iso(requestDateMs - 1000) : null,
+                billing_issues_detected_at: input.billingIssue ? iso(requestDateMs - 1000) : null,
+                grace_period_expires_date: input.graceInMs ? iso(requestDateMs + input.graceInMs) : null,
+                refunded_at: input.refunded ? iso(requestDateMs - 500) : null,
+            },
+        };
+    }
+    return { request_date_ms: requestDateMs, request_date: iso(requestDateMs), subscriber };
+}
+
+export type FakeRevenueCat = {
+    verifier: RevenueCatVerifier;
+    /** App User IDs RevenueCat was asked about, in order. */
+    calls: string[];
+    /** What RevenueCat will answer for this customer. */
+    answer(appUserId: string, response: Record<string, unknown>, options?: { originalAppUserId?: string }): void;
+    /** Make RevenueCat unreachable for every customer. */
+    failWith(reason: ConstructorParameters<typeof RevenueCatUnavailableError>[0]): void;
+    recover(): void;
+};
+
+export function createFakeRevenueCat(): FakeRevenueCat {
+    const answers = new Map<string, VerifiedSubscriber>();
+    let failure: RevenueCatUnavailableError | null = null;
+    const calls: string[] = [];
+
+    return {
+        calls,
+        verifier: {
+            isConfigured: () => true,
+            async verifyCustomer(appUserId: string) {
+                calls.push(appUserId);
+                if (failure) throw failure;
+                return (
+                    answers.get(appUserId) ??
+                    normalizeSubscriber(subscriberResponseSchema.parse(rcSubscriberResponse({ noEntitlement: true, originalAppUserId: appUserId })), {
+                        appUserId,
+                        entitlementId: "pro",
+                        acceptSandbox: true,
+                        receivedAt: new Date(),
+                    })
+                );
+            },
+        },
+        answer(appUserId, response, options = {}) {
+            const subscriber = (response.subscriber ?? {}) as Record<string, unknown>;
+            subscriber.original_app_user_id = options.originalAppUserId ?? appUserId;
+            answers.set(
+                appUserId,
+                normalizeSubscriber(subscriberResponseSchema.parse(response), {
+                    appUserId,
+                    entitlementId: "pro",
+                    acceptSandbox: true,
+                    receivedAt: new Date(),
+                })
+            );
+        },
+        failWith(reason) {
+            failure = new RevenueCatUnavailableError(reason, reason !== "unauthorized" && reason !== "not_configured");
+        },
+        recover() {
+            failure = null;
+        },
+    };
+}
+
+export type RcEventInput = {
+    id?: string;
+    type?: string;
+    appUserId?: string;
+    originalAppUserId?: string | null;
+    eventTimestampMs?: number;
+    expirationMs?: number | null;
+    graceMs?: number;
+    transactionId?: string;
+    originalTransactionId?: string;
+    store?: string;
+    environment?: string;
+    periodType?: string;
+    entitlementIds?: string[] | null;
+    productId?: string;
+    cancelReason?: string;
+    expirationReason?: string;
+    extra?: Record<string, unknown>;
+};
+
+/** A RevenueCat webhook body (`{ api_version, event }`) with sensible defaults. */
+export function rcWebhookBody(input: RcEventInput = {}): { api_version: string; event: Record<string, unknown> } {
+    const timestamp = input.eventTimestampMs ?? Date.now();
+    const appUserId = input.appUserId ?? randomUUID();
+    const event: Record<string, unknown> = {
+        id: input.id ?? randomUUID(),
+        type: input.type ?? "INITIAL_PURCHASE",
+        event_timestamp_ms: timestamp,
+        app_user_id: appUserId,
+        original_app_user_id: input.originalAppUserId === undefined ? appUserId : input.originalAppUserId,
+        aliases: [appUserId],
+        product_id: input.productId ?? PRO_PRODUCT,
+        entitlement_ids: input.entitlementIds === undefined ? ["pro"] : input.entitlementIds,
+        period_type: input.periodType ?? "NORMAL",
+        purchased_at_ms: timestamp - 1000,
+        expiration_at_ms: input.expirationMs === undefined ? timestamp + 30 * DAY : input.expirationMs,
+        store: input.store ?? "APP_STORE",
+        environment: input.environment ?? "PRODUCTION",
+        transaction_id: input.transactionId ?? "2000000222",
+        original_transaction_id: input.originalTransactionId ?? "2000000222",
+        subscriber_attributes: { $email: { value: "person@example.com" } },
+    };
+    if (input.graceMs !== undefined) event.grace_period_expiration_at_ms = timestamp + input.graceMs;
+    if (input.cancelReason) event.cancel_reason = input.cancelReason;
+    if (input.expirationReason) event.expiration_reason = input.expirationReason;
+    Object.assign(event, input.extra ?? {});
+    return { api_version: "1.0", event };
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* Stripe fake                                                                                                    */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+export type FakeStripeState = {
+    subscriptions: Map<string, Stripe.Subscription>;
+    charges: Map<string, Stripe.Charge>;
+    /** payment_intent id -> invoice id */
+    invoiceForPaymentIntent: Map<string, string>;
+    /** invoice id -> subscription id */
+    subscriptionForInvoice: Map<string, string>;
+    customersCreated: Array<Record<string, unknown>>;
+    sessionsCreated: Array<Record<string, unknown>>;
+    /** Make Stripe unreachable for API reads. */
+    down: boolean;
+    retrieveCalls: string[];
+};
+
+/** A real Stripe client (so webhook signatures are verified by Stripe's own code) with its network calls replaced. */
+export function createFakeStripe(): { stripe: Stripe; state: FakeStripeState } {
+    const state: FakeStripeState = {
+        subscriptions: new Map(),
+        charges: new Map(),
+        invoiceForPaymentIntent: new Map(),
+        subscriptionForInvoice: new Map(),
+        customersCreated: [],
+        sessionsCreated: [],
+        down: false,
+        retrieveCalls: [],
+    };
+    const stripe = new Stripe("sk_test_fake_key_for_tests_only");
+    const fake = stripe as unknown as Record<string, unknown>;
+    const unreachable = () => new Error("Stripe is unreachable");
+
+    fake.subscriptions = {
+        retrieve: async (id: string) => {
+            state.retrieveCalls.push(id);
+            if (state.down) throw unreachable();
+            const subscription = state.subscriptions.get(id);
+            if (!subscription) throw new Error(`No such subscription: ${id}`);
+            return subscription;
+        },
+    };
+    fake.charges = {
+        retrieve: async (id: string) => {
+            if (state.down) throw unreachable();
+            const charge = state.charges.get(id);
+            if (!charge) throw new Error(`No such charge: ${id}`);
+            return charge;
+        },
+    };
+    fake.invoicePayments = {
+        list: async (params: { payment: { payment_intent: string } }) => {
+            if (state.down) throw unreachable();
+            const invoiceId = state.invoiceForPaymentIntent.get(params.payment.payment_intent);
+            return { data: invoiceId ? [{ invoice: invoiceId }] : [] };
+        },
+    };
+    fake.invoices = {
+        retrieve: async (id: string) => {
+            if (state.down) throw unreachable();
+            const subscriptionId = state.subscriptionForInvoice.get(id);
+            return { id, parent: { subscription_details: { subscription: subscriptionId } } };
+        },
+    };
+    fake.customers = {
+        create: async (params: Record<string, unknown>) => {
+            if (state.down) throw unreachable();
+            state.customersCreated.push(params);
+            return { id: `cus_${randomUUID().slice(0, 8)}` };
+        },
+    };
+    fake.checkout = {
+        sessions: {
+            create: async (params: Record<string, unknown>) => {
+                if (state.down) throw unreachable();
+                state.sessionsCreated.push(params);
+                return { url: "https://checkout.stripe.com/c/pay/cs_test_fake" };
+            },
+        },
+    };
+    return { stripe, state };
+}
+
+export type StripeSubscriptionInput = {
+    id?: string;
+    customerId: string;
+    status?: Stripe.Subscription.Status;
+    periodEndMs?: number;
+    cancelAtPeriodEnd?: boolean;
+    latestInvoiceId?: string;
+    metadataUserId?: string | null;
+    priceId?: string;
+};
+
+export function stripeSubscription(input: StripeSubscriptionInput): Stripe.Subscription {
+    const periodEnd = Math.floor((input.periodEndMs ?? Date.now() + 30 * DAY) / 1000);
+    return {
+        id: input.id ?? "sub_test_1",
+        object: "subscription",
+        customer: input.customerId,
+        status: input.status ?? "active",
+        cancel_at_period_end: input.cancelAtPeriodEnd ?? false,
+        latest_invoice: input.latestInvoiceId ?? "in_test_1",
+        metadata: input.metadataUserId === null ? {} : { userId: input.metadataUserId ?? "" },
+        items: { data: [{ price: { id: input.priceId ?? "price_test_annual" }, quantity: 1, current_period_end: periodEnd }] },
+    } as unknown as Stripe.Subscription;
+}
+
+/** Builds a signed Stripe webhook request the way Stripe does. */
+export function signedStripeEvent(
+    stripe: Stripe,
+    event: { id?: string; type: string; object: unknown; created?: number }
+): { payload: string; signature: string } {
+    const payload = JSON.stringify({
+        id: event.id ?? `evt_${randomUUID().slice(0, 12)}`,
+        object: "event",
+        type: event.type,
+        created: event.created ?? Math.floor(Date.now() / 1000),
+        data: { object: event.object },
+    });
+    const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: STRIPE_WEBHOOK_SECRET });
+    return { payload, signature };
+}
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* Harness                                                                                                        */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+export type BillingHarness = {
+    app: FastifyInstance;
+    database: TestDatabase;
+    rc: FakeRevenueCat;
+    stripe: ReturnType<typeof createFakeStripe>;
+    /** Everything the server logged, as one string (for "this secret never appears" assertions). */
+    logs(): string;
+    createUser(input?: { email?: string; status?: string }): Promise<{ id: string; email: string }>;
+    tokenFor(user: { id: string; email: string }): string;
+    authHeaders(user: { id: string; email: string }): Record<string, string>;
+    sync(user: { id: string; email: string }, body?: Record<string, unknown>): ReturnType<FastifyInstance["inject"]>;
+    me(user: { id: string; email: string }): Promise<Record<string, any>>;
+    webhook(body: unknown, authorization?: string | null): ReturnType<FastifyInstance["inject"]>;
+    ledger(): Promise<Array<Record<string, any>>>;
+    billingEvents(provider?: string): Promise<Array<Record<string, any>>>;
+    reset(): Promise<void>;
+    close(): Promise<void>;
+};
+
+export async function createBillingHarness(
+    options: { webhookAuth?: string | undefined; stripeWebhookSecret?: string | undefined } = {}
+): Promise<BillingHarness> {
+    const database = await createTestDatabase();
+    const logLines: string[] = [];
+    const app = Fastify({
+        logger: { level: "trace", stream: { write: (line: string) => void logLines.push(line) } },
+    });
+    app.setValidatorCompiler(validatorCompiler);
+    app.setSerializerCompiler(serializerCompiler);
+    await app.register(fastifyRawBody, { field: "rawBody", global: false, runFirst: true, encoding: false });
+
+    app.decorate("db", database.db);
+    await app.register(authPlugin);
+    await app.register(errorHandlerPlugin);
+
+    const rc = createFakeRevenueCat();
+    app.decorate("revenueCat", rc.verifier);
+    const stripe = createFakeStripe();
+
+    await app.register(entitlementRoutes, { prefix: "/api/v1/entitlements" });
+    await app.register(revenueCatWebhookRoutes, {
+        prefix: "/api/v1/revenuecat",
+        webhookAuth: "webhookAuth" in options ? options.webhookAuth : WEBHOOK_AUTH,
+        entitlementId: "pro",
+        acceptSandbox: true,
+    });
+    await app.register(stripeRoutes, {
+        prefix: "/api/v1/stripe",
+        createStripe: () => stripe.stripe,
+        webhookSecret: "stripeWebhookSecret" in options ? options.stripeWebhookSecret : STRIPE_WEBHOOK_SECRET,
+    });
+    await app.ready();
+
+    const tokenFor = (user: { id: string; email: string }) => app.jwt.sign({ sub: user.id, role: "user", email: user.email });
+    const authHeaders = (user: { id: string; email: string }) => ({ authorization: `Bearer ${tokenFor(user)}` });
+
+    const harness: BillingHarness = {
+        app,
+        database,
+        rc,
+        stripe,
+        logs: () => logLines.join(""),
+        async createUser(input = {}) {
+            const email = input.email ?? `user-${randomUUID().slice(0, 8)}@example.com`;
+            const [row] = await database.rows<{ id: string }>(
+                `INSERT INTO users (name, email, password_hash, status, is_email_verified)
+                 VALUES ('Test User', '${email}', 'not-a-real-hash', '${input.status ?? "active"}', true) RETURNING id`
+            );
+            return { id: row!.id, email };
+        },
+        tokenFor,
+        authHeaders,
+        sync(user, body = { action: "purchase" }) {
+            return app.inject({
+                method: "POST",
+                url: "/api/v1/entitlements/revenuecat/sync",
+                headers: { ...authHeaders(user), "content-type": "application/json" },
+                payload: JSON.stringify(body),
+            });
+        },
+        async me(user) {
+            const response = await app.inject({ method: "GET", url: "/api/v1/entitlements/me", headers: authHeaders(user) });
+            if (response.statusCode !== 200) throw new Error(`/me answered ${response.statusCode}: ${response.body}`);
+            return response.json();
+        },
+        webhook(body, authorization = WEBHOOK_AUTH) {
+            return app.inject({
+                method: "POST",
+                url: "/api/v1/revenuecat/webhook",
+                headers: {
+                    "content-type": "application/json",
+                    ...(authorization === null ? {} : { authorization }),
+                },
+                payload: JSON.stringify(body),
+            });
+        },
+        ledger: () =>
+            database.rows(
+                `SELECT * FROM store_entitlements ORDER BY created_at, original_transaction_id`
+            ),
+        billingEvents: (provider) =>
+            database.rows(
+                `SELECT * FROM billing_events ${provider ? `WHERE provider = '${provider}'` : ""} ORDER BY processed_at, event_id`
+            ),
+        async reset() {
+            await database.exec(
+                `TRUNCATE TABLE store_entitlements, revenuecat_subscriptions, billing_events, stripe_subscriptions, stripe_customers, users RESTART IDENTITY CASCADE`
+            );
+            rc.recover();
+            rc.calls.length = 0;
+            logLines.length = 0;
+            stripe.state.subscriptions.clear();
+            stripe.state.charges.clear();
+            stripe.state.invoiceForPaymentIntent.clear();
+            stripe.state.subscriptionForInvoice.clear();
+            stripe.state.customersCreated.length = 0;
+            stripe.state.sessionsCreated.length = 0;
+            stripe.state.retrieveCalls.length = 0;
+            stripe.state.down = false;
+        },
+        async close() {
+            await app.close();
+            await database.close();
+        },
+    };
+    return harness;
+}

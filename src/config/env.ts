@@ -111,6 +111,24 @@ const envSchema = z.object({
     STRIPE_SUCCESS_URL: z.url().optional(),
     STRIPE_CANCEL_URL: z.url().optional(),
     STRIPE_BILLING_PORTAL_RETURN_URL: z.url().optional(),
+    /*
+     * RevenueCat (App Store / Google Play subscriptions). The backend is the authority on Pro access:
+     *   REVENUECAT_WEBHOOK_AUTH      the exact value of the "Authorization header" configured on the RevenueCat webhook
+                                    (dashboard > Integrations > Webhooks). Webhooks are rejected while it is unset.
+     *   REVENUECAT_SECRET_API_KEY    a SECRET API key (sk_...) used server-side to verify a customer with the RevenueCat
+                                    REST API. Never the public SDK key. Verification is unavailable (503) while it is unset.
+     *   REVENUECAT_API_BASE_URL      override for tests/proxies. Defaults to https://api.revenuecat.com
+     *   REVENUECAT_ENTITLEMENT_ID    the entitlement that unlocks Pro. Defaults to "pro".
+     *   REVENUECAT_ACCEPT_SANDBOX    "false" ignores sandbox/TestFlight purchases. Defaults to true, because App Review and
+                                    TestFlight purchase in the sandbox against the production backend.
+     *   REVENUECAT_API_TIMEOUT_MS    per-request timeout for the RevenueCat REST API. Defaults to 8000.
+     */
+    REVENUECAT_WEBHOOK_AUTH: z.preprocess(blankAsUnset, z.string().min(16, 'Use a long random value (at least 16 characters)').optional()),
+    REVENUECAT_SECRET_API_KEY: z.preprocess(blankAsUnset, z.string().min(8).optional()),
+    REVENUECAT_API_BASE_URL: optionalHttpsUrl(),
+    REVENUECAT_ENTITLEMENT_ID: z.preprocess(blankAsUnset, z.string().min(1).max(64).default('pro')),
+    REVENUECAT_ACCEPT_SANDBOX: z.preprocess(blankAsUnset, z.enum(['true', 'false']).default('true')),
+    REVENUECAT_API_TIMEOUT_MS: z.preprocess(blankAsUnset, z.coerce.number().int().min(500).max(30000).default(8000)),
     SHOPIFY_API_KEY: z.string().min(1).optional(),
     SHOPIFY_API_SECRET: z.string().min(1).optional(),
     SHOPIFY_WEBHOOK_SECRET: z.string().min(1).optional(),

@@ -92,7 +92,25 @@ async function recomputeUserLicense(pool: Pool, userId: string) {
     );
 }
 
+const OVERRIDE_FLAG = "--i-understand-this-overwrites-ownership";
+
 async function main() {
+    // This one-off tool predates server-side verification. It rebuilds store_entitlements from the per-user
+    // revenuecat_subscriptions summary and OVERWRITES owner_user_id, is_active, expires_at and status. Run against
+    // today's data it would reassign purchases between accounts and replace RevenueCat-verified state with an
+    // unverified summary, which the subscription verification design forbids (docs/SUBSCRIPTION_VERIFICATION.md).
+    // It does not run by accident any more.
+    if (!process.argv.includes(OVERRIDE_FLAG)) {
+        console.error(
+            [
+                "Refusing to run: this script reassigns purchase ownership and overwrites verified subscription state.",
+                "For a read-only look at unclaimed or unverified purchases use:  pnpm entitlements:report",
+                `If you really mean to run it (take a verified backup first), pass ${OVERRIDE_FLAG}.`,
+            ].join("\n")
+        );
+        process.exit(2);
+    }
+
     const databaseUrl = process.env.DATABASE_URL;
     if (!databaseUrl) {
         throw new Error("DATABASE_URL is not set");
