@@ -71,6 +71,12 @@ export type PurchaseObservation = {
     source: ObservationSource;
     /** Apply only to a purchase the ledger already knows (events for a product that is not Pro). */
     requireExistingRow: boolean;
+    /** When the purchase chain began, when the source says so (an API read, or an INITIAL_PURCHASE event). Otherwise null. */
+    purchasedAt: Date | null;
+    /** When the newest payment in the chain was made (the date of the transaction identified by `transactionIds`). */
+    latestPurchaseAt: Date | null;
+    /** When auto-renew was turned off, when the source says so. */
+    cancelledAt: Date | null;
 };
 
 /* ------------------------------------------------------------------------------------------------------------- */

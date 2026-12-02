@@ -19,6 +19,7 @@ import { authRoutes } from "./modules/auth/auth.route";
 import { entitlementRoutes } from "./modules/entitlement/entitlement.route";
 import { stripeRoutes } from "./modules/stripe/stripe.route";
 import { revenueCatWebhookRoutes } from "./modules/revenuecat/revenuecat.webhook.route";
+import { billingAdminRoutes } from "./modules/billing-admin/billing.route";
 import { adminUserRoutes } from "./modules/admin/admin-user.route";
 import { adminWorkspaceRoutes } from "./modules/admin/admin-workspace.route";
 import { auditRoutes } from "./modules/audit/audit.route";
@@ -163,6 +164,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     typedApp.register(adminUserRoutes, { prefix: "/api/v1/admin" });
     typedApp.register(adminWorkspaceRoutes, { prefix: "/api/v1/admin" });
     typedApp.register(auditRoutes, { prefix: "/api/v1/admin" });
+    typedApp.register(billingAdminRoutes, { prefix: "/api/v1/admin/billing" });
     typedApp.register(reportSyncRoutes, { prefix: "/api/v1" });
 
     return app;

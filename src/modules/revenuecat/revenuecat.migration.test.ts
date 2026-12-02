@@ -27,14 +27,20 @@ const statementsOf = (text: string): string[] =>
         .map((statement) => statement.replace(/^(--.*\n)+/gm, "").trim())
         .filter((statement) => statement.length > 0);
 
-/** A copy of the project's migrations WITHOUT 0012, so a database can be built in its "before" state. */
+/**
+ * A copy of the project's migrations up to, but NOT including, 0012: the "before" state. Later migrations are left out
+ * too, because they build on 0012 (0013's view reads the columns 0012 adds).
+ */
 function copyMigrationsWithout0012(): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "healthage-migrations-0012-"));
     fs.cpSync(MIGRATIONS_DIR, dir, { recursive: true });
-    fs.rmSync(path.join(dir, `${TAG}.sql`));
     const journalPath = path.join(dir, "meta", "_journal.json");
-    const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as { entries: Array<{ tag: string }> };
-    journal.entries = journal.entries.filter((entry) => entry.tag !== TAG);
+    const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as { entries: Array<{ idx: number; tag: string }> };
+    const cutoff = journal.entries.find((entry) => entry.tag === TAG)!.idx;
+    for (const entry of journal.entries.filter((candidate) => candidate.idx >= cutoff)) {
+        fs.rmSync(path.join(dir, `${entry.tag}.sql`));
+    }
+    journal.entries = journal.entries.filter((entry) => entry.idx < cutoff);
     fs.writeFileSync(journalPath, JSON.stringify(journal, null, 2));
     return dir;
 }
@@ -47,9 +53,12 @@ describe("migration 0012: files and journal", () => {
     it("is journalled after every earlier migration, with a later timestamp (drizzle skips an older one)", () => {
         const index = journal.entries.findIndex((entry) => entry.tag === TAG);
         assert.ok(index > 0, "listed in the journal");
-        assert.equal(index, journal.entries.length - 1, "the newest migration");
         assert.ok(journal.entries[index]!.when > journal.entries[index - 1]!.when);
         assert.equal(journal.entries[index]!.idx, journal.entries[index - 1]!.idx + 1);
+        // Whatever comes after it is later still, in order.
+        for (let next = index + 1; next < journal.entries.length; next += 1) {
+            assert.ok(journal.entries[next]!.when > journal.entries[next - 1]!.when, journal.entries[next]!.tag);
+        }
     });
 
     it("is additive only: it adds columns and one index, and never drops, renames or deletes", () => {

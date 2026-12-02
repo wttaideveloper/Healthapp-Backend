@@ -54,6 +54,11 @@ export const AUDIT_ACTIONS = {
     MEMBER_REMOVED: "member.removed",
     MEMBER_PERMANENTLY_DELETED: "member.permanently_deleted",
     INVITATION_REVOKED: "invitation.revoked",
+
+    BILLING_BACKFILL_STARTED: "billing.backfill_started",
+    BILLING_BACKFILL_COMPLETED: "billing.backfill_completed",
+    BILLING_EXPORT_DOWNLOADED: "billing.export_downloaded",
+    BILLING_UNMATCHED_REVIEWED: "billing.unmatched_reviewed",
 } as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[keyof typeof AUDIT_ACTIONS];
@@ -63,6 +68,7 @@ export const AUDIT_TARGETS = {
     MEMBER: "member",
     USER: "user",
     SESSION: "session",
+    BILLING: "billing",
 } as const;
 
 export type AuditTargetType = (typeof AUDIT_TARGETS)[keyof typeof AUDIT_TARGETS];

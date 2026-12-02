@@ -106,6 +106,8 @@ export async function applyObservation(
                 lastVerifiedSource: observation.source,
                 ownerUserId,
                 ownerClaimedAt: ownerUserId ? now : null,
+                purchasedAt: observation.purchasedAt,
+                cancelledAt: observation.cancelledAt,
                 lastSeenAt: now,
             })
             .onConflictDoNothing()
@@ -155,6 +157,13 @@ export async function applyObservation(
             rcAppUserId: sameAccount ? observation.rcAppUserId : target.rcAppUserId,
             lastVerifiedAt: observation.observedAt,
             lastVerifiedSource: observation.source,
+            // The first purchase date is learned once and kept; a renewal event never moves it.
+            purchasedAt: observation.purchasedAt ?? target.purchasedAt,
+            // Turning auto-renew back on clears the cancellation; an end of access keeps the date it was cancelled.
+            cancelledAt:
+                observation.status === "active" || observation.status === "trialing"
+                    ? null
+                    : (observation.cancelledAt ?? target.cancelledAt),
             lastSeenAt: now,
             updatedAt: now,
             ...(claims ? { ownerUserId: claimantUserId, ownerClaimedAt: now } : {}),

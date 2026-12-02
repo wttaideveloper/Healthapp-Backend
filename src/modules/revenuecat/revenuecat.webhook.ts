@@ -3,8 +3,11 @@ import type { FastifyBaseLogger } from "fastify";
 import z from "zod";
 
 import type { DB } from "@db/index";
-import { billingEvents, users } from "@db/schema";
-import { applyObservation, mirrorRevenuecatSubscription } from "./revenuecat.ledger";
+import { billingEvents, users, type SelectStoreEntitlement } from "@db/schema";
+import { applyObservation, mirrorRevenuecatSubscription, type LedgerExecutor } from "./revenuecat.ledger";
+import { revenueCatEventTransaction } from "@modules/billing-admin/billing.drafts";
+import { recordTransaction, reverseRefund } from "@modules/billing-admin/billing.transactions";
+import { recordUnmatchedCustomer, unmatchedReasonFor } from "@modules/billing-admin/billing.unmatched";
 import {
     deriveState,
     isUserIdShaped,
@@ -50,6 +53,13 @@ export const webhookEventSchema = z
         expiration_reason: z.string().max(64).nullish(),
         transferred_from: z.array(z.string().max(255)).max(100).nullish(),
         transferred_to: z.array(z.string().max(255)).max(100).nullish(),
+        // What RevenueCat reports about the money. All optional: a figure that is absent is shown as Unavailable.
+        price: z.number().nullish(),
+        price_in_purchased_currency: z.number().nullish(),
+        currency: z.string().max(8).nullish(),
+        tax_percentage: z.number().nullish(),
+        commission_percentage: z.number().nullish(),
+        takehome_percentage: z.number().nullish(),
     })
     .loose();
 
@@ -212,6 +222,10 @@ export function mapEvent(event: RevenueCatWebhookEvent, config: WebhookConfig, n
             source: "revenuecat_webhook",
             // An event for a product that does not unlock Pro may only update a purchase we already hold.
             requireExistingRow: !entitlementIds.includes(config.entitlementId),
+            // Only a purchase event says when the chain began. A renewal's purchased_at_ms is the renewal date.
+            purchasedAt: event.type === "INITIAL_PURCHASE" ? parseDate(event.purchased_at_ms) : null,
+            latestPurchaseAt: parseDate(event.purchased_at_ms),
+            cancelledAt: event.type === "CANCELLATION" && !facts.refundedAt ? observedAt : null,
         },
     };
 }
@@ -243,6 +257,33 @@ export type WebhookResult = {
     detail: string | null;
     userId: string | null;
 };
+
+/**
+ * Puts the money an event reports on record (a payment, a renewal, a refund). Inside the same transaction as the event.
+ * A purchase of a product that is not Pro, for a purchase we do not hold, is not ours to record.
+ */
+async function recordEventTransaction(
+    tx: LedgerExecutor,
+    event: RevenueCatWebhookEvent,
+    observation: PurchaseObservation,
+    row: SelectStoreEntitlement | null,
+    ownerCandidate: string | null
+): Promise<void> {
+    const mapped = revenueCatEventTransaction(event, {
+        userId: row?.ownerUserId ?? ownerCandidate,
+        storeEntitlementId: row?.id ?? null,
+        platform: observation.platform,
+        isSandbox: observation.isSandbox,
+        observedAt: observation.observedAt,
+        originalTransactionId: row?.originalTransactionId ?? null,
+    });
+    if (!mapped) return;
+    if (mapped.kind === "reverse") {
+        await reverseRefund(tx, "revenuecat", mapped.refundKey, mapped.observedAt);
+    } else {
+        await recordTransaction(tx, mapped.draft);
+    }
+}
 
 export async function processRevenueCatEvent(
     app: { db: DB; log: FastifyBaseLogger },
@@ -279,9 +320,16 @@ export async function processRevenueCatEvent(
 
         // The id RevenueCat reports only counts as an account when that account exists.
         let ownerCandidate = mapping.ownerCandidate;
-        if (ownerCandidate) {
-            const [account] = await tx.select({ id: users.id }).from(users).where(eq(users.id, ownerCandidate)).limit(1);
-            if (!account) ownerCandidate = null;
+        const reportedAppUserId = event.app_user_id ?? event.original_app_user_id ?? null;
+        let accountExists = false;
+        {
+            // Whether the id RevenueCat reports is an existing account, even when its history keeps it from being an owner.
+            const lookupId = ownerCandidate ?? (isUserIdShaped(reportedAppUserId) ? reportedAppUserId : null);
+            if (lookupId) {
+                const [account] = await tx.select({ id: users.id }).from(users).where(eq(users.id, lookupId)).limit(1);
+                accountExists = Boolean(account);
+                if (!account) ownerCandidate = null;
+            }
         }
 
         const applied = await applyObservation(tx, mapping.observation, {
@@ -290,6 +338,22 @@ export async function processRevenueCatEvent(
             newRowOwnerUserId: ownerCandidate,
             now,
         });
+
+        // History is history: the money is recorded whether or not this event also changed the purchase's state (a late
+        // or replayed event is "stale" for state, but the payment really happened).
+        const knownRow = applied.outcome === "ignored" ? null : applied.row;
+        if (!(applied.outcome === "ignored" && mapping.observation.requireExistingRow)) {
+            await recordEventTransaction(tx, event, mapping.observation, knownRow, ownerCandidate);
+        }
+        if (knownRow && !knownRow.ownerUserId && reportedAppUserId) {
+            await recordUnmatchedCustomer(tx, {
+                rcAppUserId: reportedAppUserId,
+                reason: unmatchedReasonFor(reportedAppUserId, accountExists),
+                source: "webhook",
+                productId: event.product_id ?? null,
+                storeEntitlementId: knownRow.id,
+            });
+        }
 
         if (applied.outcome === "ignored") return finish("ignored", applied.reason, null);
         if (applied.outcome === "stale") return finish("stale", "older_than_ledger", applied.row.ownerUserId);

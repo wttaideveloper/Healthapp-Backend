@@ -12,6 +12,8 @@ import {
     type ClaimMode,
 } from "./revenuecat.ledger";
 import { hasStoreAccess, isTerminalStatus, type PurchaseObservation } from "./revenuecat.model";
+import { revenueCatObservationTransactions } from "@modules/billing-admin/billing.drafts";
+import { recordTransaction } from "@modules/billing-admin/billing.transactions";
 
 /**
  * "Sync" for the signed-in user.
@@ -71,6 +73,14 @@ export async function syncUserEntitlement(
             if (result.outcome === "created" || result.outcome === "updated" || result.outcome === "claimed") {
                 if (result.row.ownerUserId === userId) {
                     await mirrorRevenuecatSubscription(tx, result.row, "revenuecat_api", now);
+                }
+            }
+
+            // Put the purchase on the admin transaction history too (the API gives dates, not prices; the webhook fills
+            // the money in). A purchase owned by another account is not this person's to record.
+            if (result.outcome !== "conflict" && result.outcome !== "ignored") {
+                for (const draft of revenueCatObservationTransactions(observation, result.row, "api_sync")) {
+                    await recordTransaction(tx, draft);
                 }
             }
 

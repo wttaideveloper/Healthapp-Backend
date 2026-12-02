@@ -40,6 +40,10 @@ export const storeEntitlements = pgTable(
         /** revenuecat_webhook | revenuecat_api; NULL for rows reported by the client before verification existed. */
         lastVerifiedSource: text("last_verified_source"),
         ownerClaimedAt: timestamp("owner_claimed_at", { withTimezone: true }),
+        /** When the purchase chain began (the first purchase), when the provider told us. NULL = not known. */
+        purchasedAt: timestamp("purchased_at", { withTimezone: true }),
+        /** When auto-renew was turned off. Access still runs to the end of the paid period. */
+        cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
         ...timestamps,
     },
     (table) => [

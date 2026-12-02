@@ -9,7 +9,7 @@ import "../shopify/shopify.test-env";
 
 import { randomUUID } from "node:crypto";
 
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type LightMyRequestResponse } from "fastify";
 import fastifyRawBody from "fastify-raw-body";
 import { serializerCompiler, validatorCompiler } from "fastify-type-provider-zod";
 import Stripe from "stripe";
@@ -19,6 +19,7 @@ import { errorHandlerPlugin } from "@plugins/error-handler.plugin";
 import { createTestDatabase, type TestDatabase } from "../shopify/shopify.pglite.test-env";
 import { entitlementRoutes } from "../entitlement/entitlement.route";
 import { stripeRoutes } from "../stripe/stripe.route";
+import { billingAdminRoutes } from "../billing-admin/billing.route";
 import {
     normalizeSubscriber,
     RevenueCatUnavailableError,
@@ -94,6 +95,8 @@ export function rcSubscriberResponse(input: RcSubscriberInput = {}): Record<stri
 
 export type FakeRevenueCat = {
     verifier: RevenueCatVerifier;
+    /** Switch the verifier between configured (default) and not configured. */
+    setConfigured(value: boolean): void;
     /** App User IDs RevenueCat was asked about, in order. */
     calls: string[];
     /** What RevenueCat will answer for this customer. */
@@ -107,11 +110,15 @@ export function createFakeRevenueCat(): FakeRevenueCat {
     const answers = new Map<string, VerifiedSubscriber>();
     let failure: RevenueCatUnavailableError | null = null;
     const calls: string[] = [];
+    let configured = true;
 
     return {
         calls,
+        setConfigured(value: boolean) {
+            configured = value;
+        },
         verifier: {
-            isConfigured: () => true,
+            isConfigured: () => configured,
             async verifyCustomer(appUserId: string) {
                 calls.push(appUserId);
                 if (failure) throw failure;
@@ -333,12 +340,16 @@ export type BillingHarness = {
     stripe: ReturnType<typeof createFakeStripe>;
     /** Everything the server logged, as one string (for "this secret never appears" assertions). */
     logs(): string;
-    createUser(input?: { email?: string; status?: string }): Promise<{ id: string; email: string }>;
-    tokenFor(user: { id: string; email: string }): string;
-    authHeaders(user: { id: string; email: string }): Record<string, string>;
-    sync(user: { id: string; email: string }, body?: Record<string, unknown>): ReturnType<FastifyInstance["inject"]>;
+    createUser(input?: { email?: string; status?: string; role?: "user" | "admin"; name?: string }): Promise<{ id: string; email: string; role: string }>;
+    tokenFor(user: { id: string; email: string; role?: string }): string;
+    authHeaders(user: { id: string; email: string; role?: string }): Record<string, string>;
+    /** An authenticated request. `user` null sends no token. */
+    request(method: "GET" | "POST" | "PATCH", url: string, user: { id: string; email: string; role?: string } | null, body?: unknown): Promise<LightMyRequestResponse>;
+    /** Waits for background work the app started (the backfill). */
+    settleBackground(): Promise<void>;
+    sync(user: { id: string; email: string }, body?: Record<string, unknown>): Promise<LightMyRequestResponse>;
     me(user: { id: string; email: string }): Promise<Record<string, any>>;
-    webhook(body: unknown, authorization?: string | null): ReturnType<FastifyInstance["inject"]>;
+    webhook(body: unknown, authorization?: string | null): Promise<LightMyRequestResponse>;
     ledger(): Promise<Array<Record<string, any>>>;
     billingEvents(provider?: string): Promise<Array<Record<string, any>>>;
     reset(): Promise<void>;
@@ -372,6 +383,13 @@ export async function createBillingHarness(
         entitlementId: "pro",
         acceptSandbox: true,
     });
+    const background: Array<Promise<unknown>> = [];
+    await app.register(billingAdminRoutes, {
+        prefix: "/api/v1/admin/billing",
+        schedule: (task) => {
+            background.push(task().catch(() => undefined));
+        },
+    });
     await app.register(stripeRoutes, {
         prefix: "/api/v1/stripe",
         createStripe: () => stripe.stripe,
@@ -379,8 +397,9 @@ export async function createBillingHarness(
     });
     await app.ready();
 
-    const tokenFor = (user: { id: string; email: string }) => app.jwt.sign({ sub: user.id, role: "user", email: user.email });
-    const authHeaders = (user: { id: string; email: string }) => ({ authorization: `Bearer ${tokenFor(user)}` });
+    const tokenFor = (user: { id: string; email: string; role?: string }) =>
+        app.jwt.sign({ sub: user.id, role: (user.role ?? "user") as "user" | "admin", email: user.email });
+    const authHeaders = (user: { id: string; email: string; role?: string }) => ({ authorization: `Bearer ${tokenFor(user)}` });
 
     const harness: BillingHarness = {
         app,
@@ -390,14 +409,27 @@ export async function createBillingHarness(
         logs: () => logLines.join(""),
         async createUser(input = {}) {
             const email = input.email ?? `user-${randomUUID().slice(0, 8)}@example.com`;
+            const role = input.role ?? "user";
+            const name = (input.name ?? "Test User").replace(/'/g, "''");
             const [row] = await database.rows<{ id: string }>(
-                `INSERT INTO users (name, email, password_hash, status, is_email_verified)
-                 VALUES ('Test User', '${email}', 'not-a-real-hash', '${input.status ?? "active"}', true) RETURNING id`
+                `INSERT INTO users (name, email, password_hash, status, is_email_verified, role)
+                 VALUES ('${name}', '${email}', 'not-a-real-hash', '${input.status ?? "active"}', true, '${role}') RETURNING id`
             );
-            return { id: row!.id, email };
+            return { id: row!.id, email, role };
         },
         tokenFor,
         authHeaders,
+        request(method, url, user, body) {
+            return app.inject({
+                method,
+                url,
+                headers: { ...(user ? authHeaders(user) : {}), ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+                ...(body !== undefined ? { payload: JSON.stringify(body) } : {}),
+            });
+        },
+        async settleBackground() {
+            await Promise.all(background.splice(0));
+        },
         sync(user, body = { action: "purchase" }) {
             return app.inject({
                 method: "POST",
@@ -432,9 +464,11 @@ export async function createBillingHarness(
             ),
         async reset() {
             await database.exec(
-                `TRUNCATE TABLE store_entitlements, revenuecat_subscriptions, billing_events, stripe_subscriptions, stripe_customers, users RESTART IDENTITY CASCADE`
+                `TRUNCATE TABLE billing_transactions, rc_backfill_runs, rc_unmatched_customers, audit_logs, store_entitlements, revenuecat_subscriptions, billing_events, stripe_subscriptions, stripe_customers, users RESTART IDENTITY CASCADE`
             );
             rc.recover();
+            rc.setConfigured(true);
+            await Promise.all(background.splice(0));
             rc.calls.length = 0;
             logLines.length = 0;
             stripe.state.subscriptions.clear();

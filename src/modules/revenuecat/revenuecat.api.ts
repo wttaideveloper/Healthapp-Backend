@@ -191,6 +191,9 @@ export function normalizeSubscriber(
         rcAppUserId: options.appUserId,
         source: "revenuecat_api",
         requireExistingRow: false,
+        purchasedAt: parseDate(subscription.original_purchase_date) ?? parseDate(subscription.purchase_date),
+        latestPurchaseAt: parseDate(subscription.purchase_date),
+        cancelledAt: unsubscribeAt,
     });
     return base;
 }

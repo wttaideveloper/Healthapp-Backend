@@ -8,6 +8,8 @@ import { env } from "@config/env";
 import { BadRequestError, ConflictError, NotFoundError } from "@core/errors/http-errors";
 import { billingEvents, stripeCustomers, stripeSubscriptions, users } from "@db/schema";
 import { getEntitlementState } from "@modules/entitlement/entitlement.service";
+import { stripeInvoiceTransaction, stripeRefundTransaction } from "@modules/billing-admin/billing.drafts";
+import { recordTransaction } from "@modules/billing-admin/billing.transactions";
 
 const stripeCheckoutBodySchema = z.object({
     priceId: z.string().trim().min(1).max(255).optional(),
@@ -135,6 +137,12 @@ type StripePlan =
           revoke: { reason: RevokeReason; invoiceId: string } | null;
           /** Identity hints from the event, checked against the stored binding, never trusted on their own. */
           hintedUserId: string | null;
+          /** The paid invoice this event reports, for the admin transaction history. */
+          invoice?: unknown;
+          /** The refunded charge this event reports (full or partial), with the invoice and subscription it belongs to. */
+          refundCharge?: { charge: unknown; invoiceId: string | null; subscriptionId: string | null } | null;
+          /** When Stripe says the event happened. */
+          eventAt?: Date;
       };
 
 async function readSubscription(stripe: Stripe, subscriptionId: string): Promise<{ subscription: Stripe.Subscription; verifiedAt: Date }> {
@@ -205,17 +213,26 @@ async function planStripeEvent(stripe: Stripe, event: Stripe.Event): Promise<Str
             const subscriptionId = idOf(invoice.parent?.subscription_details?.subscription as string | { id: string } | undefined);
             if (!subscriptionId) return { kind: "ignore", detail: "invoice_without_subscription" };
             const { subscription, verifiedAt } = await readSubscription(stripe, subscriptionId);
-            return { kind: "subscription", subscription, verifiedAt, revoke: null, hintedUserId: subscription.metadata?.userId ?? null };
+            return {
+                kind: "subscription",
+                subscription,
+                verifiedAt,
+                revoke: null,
+                hintedUserId: subscription.metadata?.userId ?? null,
+                // A paid invoice is a payment; a failed one moved no money.
+                ...(event.type === "invoice.paid" ? { invoice, eventAt: new Date(event.created * 1000) } : {}),
+            };
         }
 
         case "charge.refunded":
         case "charge.dispute.created": {
             let charge: Stripe.Charge;
             let reason: RevokeReason;
+            let partialRefund = false;
             if (event.type === "charge.refunded") {
                 charge = event.data.object as Stripe.Charge;
-                // A partial refund is a goodwill gesture, not the end of the subscription.
-                if (!charge.refunded) return { kind: "ignore", detail: "partial_refund" };
+                // A partial refund is recorded as a refund, but it does not end access: it is not the end of the subscription.
+                partialRefund = !charge.refunded;
                 reason = "refunded";
             } else {
                 const dispute = event.data.object as Stripe.Dispute;
@@ -230,8 +247,13 @@ async function planStripeEvent(stripe: Stripe, event: Stripe.Event): Promise<Str
                 kind: "subscription",
                 subscription,
                 verifiedAt,
-                revoke: { reason, invoiceId: target.invoiceId },
+                revoke: partialRefund ? null : { reason, invoiceId: target.invoiceId },
                 hintedUserId: subscription.metadata?.userId ?? null,
+                refundCharge:
+                    event.type === "charge.refunded"
+                        ? { charge, invoiceId: target.invoiceId, subscriptionId: target.subscriptionId }
+                        : null,
+                eventAt: new Date(event.created * 1000),
             };
         }
 
@@ -326,16 +348,40 @@ async function applyStripePlan(
 
         if (plan.kind === "ignore") return finish("ignored", plan.detail);
 
+        // The money this event reports goes on the transaction history whatever else happens to the subscription: a payment
+        // or a refund really happened even when the subscription row is unchanged, stale or in conflict.
+        const record = async (userId: string | null) => {
+            const observedAt = plan.eventAt ?? plan.verifiedAt;
+            const draft = plan.invoice
+                ? stripeInvoiceTransaction(plan.invoice, { userId, observedAt })
+                : plan.refundCharge
+                  ? stripeRefundTransaction(plan.refundCharge.charge, {
+                        userId,
+                        observedAt,
+                        invoiceId: plan.refundCharge.invoiceId,
+                        subscriptionId: plan.refundCharge.subscriptionId,
+                    })
+                  : null;
+            if (draft) await recordTransaction(tx, draft);
+        };
+
         const values = subscriptionValues(plan.subscription);
-        if (!values.stripeCustomerId) return finish("ignored", "subscription_without_customer");
+        if (!values.stripeCustomerId) {
+            await record(null);
+            return finish("ignored", "subscription_without_customer");
+        }
 
         // One subscription is handled by one transaction at a time.
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`stripe:${plan.subscription.id}`}, 0))`);
 
         const account = await resolveStripeAccount(tx, values.stripeCustomerId, plan.hintedUserId);
-        if (!account) return finish("ignored", "no_account_for_customer");
+        if (!account) {
+            await record(null);
+            return finish("ignored", "no_account_for_customer");
+        }
         if ("conflict" in account) {
             app.log.warn({ eventId: event.id, eventType: event.type }, "Stripe event conflicts with the stored account binding");
+            await record(null);
             return finish("conflict", account.conflict);
         }
 
@@ -348,9 +394,11 @@ async function applyStripePlan(
         // A subscription never changes hands.
         if (existing && existing.userId !== account.userId) {
             app.log.warn({ eventId: event.id, eventType: event.type }, "Stripe subscription belongs to a different account");
+            await record(null);
             return finish("conflict", "subscription_belongs_to_a_different_account", existing.userId);
         }
         if (existing?.lastVerifiedAt && plan.verifiedAt.getTime() < existing.lastVerifiedAt.getTime()) {
+            await record(account.userId);
             return finish("stale", "older_than_stored_state", account.userId);
         }
 
@@ -403,6 +451,7 @@ async function applyStripePlan(
                 setWhere: or(isNull(stripeSubscriptions.lastVerifiedAt), lte(stripeSubscriptions.lastVerifiedAt, plan.verifiedAt)),
             });
 
+        await record(account.userId);
         return finish("processed", plan.revoke ? plan.revoke.reason : null, account.userId);
     });
 }
