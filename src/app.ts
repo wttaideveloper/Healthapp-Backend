@@ -28,6 +28,7 @@ import { legalRoutes } from "./modules/legal/legal.route";
 import { shopifyOrderPaidWebhookRoutes, shopifyRoutes } from "./modules/shopify/shopify.route";
 import { reportSyncRoutes } from "./modules/report-sync/report-sync.route";
 import { appVersionRoutes } from "./modules/app-version/app-version.route";
+import { pricingRoutes } from "./modules/pricing/pricing.route";
 
 /** Swagger UI is developer tooling: off in production unless explicitly forced on. */
 const isSwaggerEnabled =
@@ -154,6 +155,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     typedApp.register(healthRoutes, { prefix: '/api/v1/health' });
     // Public, no authentication: apps ask before anyone signs in.
     typedApp.register(appVersionRoutes, { prefix: "/api/v1/app-version" });
+    // Public, no authentication: the price is shown before anyone signs in.
+    typedApp.register(pricingRoutes, { prefix: "/api/v1/pricing" });
     typedApp.register(authRoutes, { prefix: "/api/v1/auth" });
     typedApp.register(entitlementRoutes, { prefix: "/api/v1/entitlements" });
     typedApp.register(workspaceRoutes, { prefix: "/api/v1/workspaces" });

@@ -38,6 +38,11 @@ ADMIN_BOOTSTRAP_TOKEN=optional-recovery-token
 STRIPE_SECRET_KEY=sk_test_or_live_key
 STRIPE_WEBHOOK_SECRET=whsec_from_stripe_webhook_endpoint
 STRIPE_PRICE_ID_ANNUAL=price_id
+# Optional temporary Stripe pricing (off by default). See docs/DYNAMIC_PRICING.md.
+# PRICING_TEMPORARY_ENABLED=false
+# STRIPE_PRICE_ID_ANNUAL_TEMPORARY=price_id_of_the_temporary_price
+# PRICING_ANNUAL_REGULAR_AMOUNT=49
+# PRICING_ANNUAL_TEMPORARY_AMOUNT=1
 STRIPE_SUCCESS_URL=https://your-app.example.com/billing/success
 STRIPE_CANCEL_URL=https://your-app.example.com/billing/cancel
 STRIPE_BILLING_PORTAL_RETURN_URL=https://your-app.example.com/settings/billing
@@ -235,6 +240,10 @@ Auth:
 - `POST /api/v1/auth/forgot-password`
 - `POST /api/v1/auth/reset-password`
 
+Pricing (public):
+
+- `GET /api/v1/pricing/subscription`
+
 Entitlements:
 
 - `GET /api/v1/entitlements/me`
@@ -337,6 +346,19 @@ After Stripe checkout, frontend should poll `GET /api/v1/entitlements/me` until 
 ```
 
 If `stripe_customers` has rows but `stripe_subscriptions` is empty, checkout is working but webhooks are not reaching or passing signature verification.
+
+### Stripe price
+
+The price charged by the Stripe checkout (web, Windows and macOS) is selected by the server, never by the app, and the apps read what to display from `GET /api/v1/pricing/subscription`. It can be switched to a temporary price and back from configuration alone, without a new app build. Apple and Google in-app purchases are charged at the store's own price and are not affected. Full notes: `docs/DYNAMIC_PRICING.md` (that folder is git-ignored in this repository).
+
+To run the temporary price:
+
+1. Create a yearly USD recurring Price for it in the Stripe Dashboard (nothing here creates it) and set `STRIPE_PRICE_ID_ANNUAL_TEMPORARY` to its id. `PRICING_ANNUAL_TEMPORARY_AMOUNT` (default `1`) and `PRICING_ANNUAL_REGULAR_AMOUNT` (default `49`) must say what those Prices charge.
+2. `pnpm pricing:verify` reads both Prices from Stripe (read-only) and reports any difference.
+3. Set `PRICING_TEMPORARY_ENABLED=true` and recreate the container: `docker compose up -d app` (a plain `restart` does not re-read `.env`).
+4. To go back, set `PRICING_TEMPORARY_ENABLED=false` and recreate the container again. There is no automatic end date.
+
+Checkout refuses (`503 PRICING_MISCONFIGURED`) when the Stripe Price does not charge what is configured, so run `pnpm pricing:verify` before deploying too. People who subscribe at the temporary price keep it: their subscription renews at that price until it is changed in Stripe.
 
 ## RevenueCat Setup
 

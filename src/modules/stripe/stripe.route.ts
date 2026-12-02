@@ -5,14 +5,32 @@ import z from "zod";
 import { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 
 import { env } from "@config/env";
-import { BadRequestError, ConflictError, NotFoundError } from "@core/errors/http-errors";
+import { BadRequestError, ConflictError, NotFoundError, ServiceUnavailableError } from "@core/errors/http-errors";
 import { billingEvents, stripeCustomers, stripeSubscriptions, users } from "@db/schema";
 import { getEntitlementState } from "@modules/entitlement/entitlement.service";
 import { stripeInvoiceTransaction, stripeRefundTransaction } from "@modules/billing-admin/billing.drafts";
 import { recordTransaction } from "@modules/billing-admin/billing.transactions";
+import {
+    displayPriceToMinor,
+    readPricingSettings,
+    resolveSubscriptionPricing,
+    toPublicPricing,
+    type SubscriptionPricing,
+} from "@modules/pricing/pricing.config";
+import { findStripePriceProblems } from "@modules/pricing/pricing.stripe";
 
 const stripeCheckoutBodySchema = z.object({
+    /**
+     * Never chooses the price. The server selects the Stripe Price (see src/modules/pricing); a value here is only
+     * accepted when it is that same Price, and refused otherwise.
+     */
     priceId: z.string().trim().min(1).max(255).optional(),
+    /**
+     * The price (in dollars) the person was shown. It never sets what is charged: it is only compared with the price the
+     * server is currently charging, so a price that changed after the screen was drawn is reported (409 PRICE_CHANGED)
+     * instead of being charged unseen. Optional, so existing clients keep working.
+     */
+    expectedDisplayPrice: z.number().finite().positive().max(1_000_000).optional(),
     successUrl: z.string().url().optional(),
     cancelUrl: z.string().url().optional(),
 });
@@ -29,6 +47,8 @@ export type StripeRouteOptions = {
     createStripe?: () => Stripe;
     /** Defaults to STRIPE_WEBHOOK_SECRET. */
     webhookSecret?: string | undefined;
+    /** Tests pass their own pricing; the server resolves it from the environment, exactly as the pricing endpoint does. */
+    pricing?: SubscriptionPricing;
 };
 
 function createDefaultStripeClient(): Stripe {
@@ -459,6 +479,8 @@ async function applyStripePlan(
 export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (app, options) => {
     const createStripe = options.createStripe ?? createDefaultStripeClient;
     const webhookSecret = "webhookSecret" in options ? options.webhookSecret : env.STRIPE_WEBHOOK_SECRET;
+    // The same resolution the public pricing endpoint serves, so what is displayed is what is selected here.
+    const pricing = options.pricing ?? resolveSubscriptionPricing(readPricingSettings());
 
     app.post(
         "/checkout",
@@ -488,17 +510,36 @@ export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (ap
                 throw new ConflictError("You already have an active subscription.", { code: "ALREADY_SUBSCRIBED" });
             }
 
-            const stripeCustomerId = await getOrCreateStripeCustomerId(app, stripe, userId);
-            const priceId = req.body.priceId ?? env.STRIPE_PRICE_ID_ANNUAL;
-            const { successUrl, cancelUrl } = resolveCheckoutUrls(req.body.successUrl, req.body.cancelUrl);
-
+            // The price is selected here, on the server (regular or temporary, per the pricing configuration). Nothing the
+            // client sends chooses it, and nothing is created at Stripe until it has been settled.
+            const priceId = pricing.active.stripePriceId;
             if (!priceId) {
-                throw new BadRequestError("Missing Stripe price id. Provide priceId or set STRIPE_PRICE_ID_ANNUAL");
+                throw new BadRequestError("Missing Stripe price id. Set STRIPE_PRICE_ID_ANNUAL");
             }
-            // The price is configured on the server. A client may not pick another one from the Stripe account.
-            if (env.STRIPE_PRICE_ID_ANNUAL && priceId !== env.STRIPE_PRICE_ID_ANNUAL) {
+            if (req.body.priceId !== undefined && req.body.priceId !== priceId) {
                 throw new BadRequestError("Unknown price");
             }
+            // The person saw one price; the server is charging another (the configuration changed meanwhile). Say so
+            // instead of charging it: the app shows the new price and asks again.
+            if (
+                req.body.expectedDisplayPrice !== undefined &&
+                displayPriceToMinor(req.body.expectedDisplayPrice) !== pricing.active.amountMinor
+            ) {
+                throw new ConflictError("The subscription price has changed.", {
+                    code: "PRICE_CHANGED",
+                    pricing: toPublicPricing(pricing),
+                });
+            }
+            // The displayed price and the charged price come from different places (this configuration and the Stripe Price).
+            // A Price that charges something else than what is displayed is not used.
+            const priceProblems = await findStripePriceProblems(stripe, priceId, pricing.active.amountMinor);
+            if (priceProblems.length > 0) {
+                req.log.error({ priceId, problems: priceProblems }, "Stripe Price does not match the pricing configuration; checkout refused");
+                throw new ServiceUnavailableError("PRICING_MISCONFIGURED", "Checkout is temporarily unavailable. Please try again later.");
+            }
+
+            const stripeCustomerId = await getOrCreateStripeCustomerId(app, stripe, userId);
+            const { successUrl, cancelUrl } = resolveCheckoutUrls(req.body.successUrl, req.body.cancelUrl);
 
             const session = await stripe.checkout.sessions.create({
                 mode: "subscription",

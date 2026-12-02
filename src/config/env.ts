@@ -107,7 +107,22 @@ const envSchema = z.object({
     ADMIN_BOOTSTRAP_TOKEN: z.string().optional(),
     STRIPE_SECRET_KEY: z.string().min(1).optional(),
     STRIPE_WEBHOOK_SECRET: z.string().min(1).optional(),
+    /** The regular annual Stripe Price (see src/modules/pricing). */
     STRIPE_PRICE_ID_ANNUAL: z.string().min(1).optional(),
+    /*
+     * Temporary annual pricing for the Stripe web / desktop checkout (see src/modules/pricing and docs/DYNAMIC_PRICING.md).
+     * Never applies to Apple or Google in-app purchases: those are charged at the store's own price.
+     *   PRICING_TEMPORARY_ENABLED         "true" switches the temporary price on; anything else (or unset) means the regular price.
+     *   STRIPE_PRICE_ID_ANNUAL_TEMPORARY  the Stripe Price to charge while it is on. It must already exist in Stripe.
+     *   PRICING_ANNUAL_REGULAR_AMOUNT     what the regular Stripe Price charges, in dollars. Defaults to 49.
+     *   PRICING_ANNUAL_TEMPORARY_AMOUNT   what the temporary Stripe Price charges, in dollars. Defaults to 1.
+     * These are read as plain text on purpose: a mistake in them never stops the server from starting. The pricing module
+     * checks them, falls back to the regular price and logs which variable is wrong.
+     */
+    PRICING_TEMPORARY_ENABLED: z.preprocess(blankAsUnset, z.string().max(64).optional()),
+    STRIPE_PRICE_ID_ANNUAL_TEMPORARY: z.preprocess(blankAsUnset, z.string().max(255).optional()),
+    PRICING_ANNUAL_REGULAR_AMOUNT: z.preprocess(blankAsUnset, z.string().max(64).optional()),
+    PRICING_ANNUAL_TEMPORARY_AMOUNT: z.preprocess(blankAsUnset, z.string().max(64).optional()),
     STRIPE_SUCCESS_URL: z.url().optional(),
     STRIPE_CANCEL_URL: z.url().optional(),
     STRIPE_BILLING_PORTAL_RETURN_URL: z.url().optional(),

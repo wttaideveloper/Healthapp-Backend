@@ -20,6 +20,8 @@ import { createTestDatabase, type TestDatabase } from "../shopify/shopify.pglite
 import { entitlementRoutes } from "../entitlement/entitlement.route";
 import { reportSyncRoutes } from "../report-sync/report-sync.route";
 import { stripeRoutes } from "../stripe/stripe.route";
+import { pricingRoutes } from "../pricing/pricing.route";
+import type { SubscriptionPricing } from "../pricing/pricing.config";
 import { billingAdminRoutes } from "../billing-admin/billing.route";
 import {
     normalizeSubscriber,
@@ -218,9 +220,35 @@ export type FakeStripeState = {
     subscriptionForInvoice: Map<string, string>;
     customersCreated: Array<Record<string, unknown>>;
     sessionsCreated: Array<Record<string, unknown>>;
+    /** The Stripe Prices that exist in the fake account, by id. */
+    prices: Map<string, Record<string, unknown>>;
     /** Make Stripe unreachable for API reads. */
     down: boolean;
     retrieveCalls: string[];
+};
+
+/** A yearly USD Stripe Price, as Stripe returns it. */
+export function fakeStripePrice(id: string, unitAmount: number | null, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+        id,
+        object: "price",
+        active: true,
+        currency: "usd",
+        type: "recurring",
+        billing_scheme: "per_unit",
+        unit_amount: unitAmount,
+        recurring: { interval: "year", interval_count: 1, usage_type: "licensed" },
+        ...overrides,
+    };
+}
+
+/** The Prices the test configuration points at: the regular $49 one and a $1 one for temporary pricing. */
+export const TEST_REGULAR_PRICE_ID = "price_test_annual";
+export const TEST_TEMPORARY_PRICE_ID = "price_test_temporary_one_dollar";
+const seedPrices = (prices: Map<string, Record<string, unknown>>) => {
+    prices.clear();
+    prices.set(TEST_REGULAR_PRICE_ID, fakeStripePrice(TEST_REGULAR_PRICE_ID, 4900));
+    prices.set(TEST_TEMPORARY_PRICE_ID, fakeStripePrice(TEST_TEMPORARY_PRICE_ID, 100));
 };
 
 /** A real Stripe client (so webhook signatures are verified by Stripe's own code) with its network calls replaced. */
@@ -232,9 +260,11 @@ export function createFakeStripe(): { stripe: Stripe; state: FakeStripeState } {
         subscriptionForInvoice: new Map(),
         customersCreated: [],
         sessionsCreated: [],
+        prices: new Map(),
         down: false,
         retrieveCalls: [],
     };
+    seedPrices(state.prices);
     const stripe = new Stripe("sk_test_fake_key_for_tests_only");
     const fake = stripe as unknown as Record<string, unknown>;
     const unreachable = () => new Error("Stripe is unreachable");
@@ -268,6 +298,14 @@ export function createFakeStripe(): { stripe: Stripe; state: FakeStripeState } {
             if (state.down) throw unreachable();
             const subscriptionId = state.subscriptionForInvoice.get(id);
             return { id, parent: { subscription_details: { subscription: subscriptionId } } };
+        },
+    };
+    fake.prices = {
+        retrieve: async (id: string) => {
+            if (state.down) throw unreachable();
+            const price = state.prices.get(id);
+            if (!price) throw Object.assign(new Error(`No such price: '${id}'`), { code: "resource_missing" });
+            return price;
         },
     };
     fake.customers = {
@@ -358,7 +396,7 @@ export type BillingHarness = {
 };
 
 export async function createBillingHarness(
-    options: { webhookAuth?: string | undefined; stripeWebhookSecret?: string | undefined } = {}
+    options: { webhookAuth?: string | undefined; stripeWebhookSecret?: string | undefined; pricing?: SubscriptionPricing } = {}
 ): Promise<BillingHarness> {
     const database = await createTestDatabase();
     const logLines: string[] = [];
@@ -396,7 +434,9 @@ export async function createBillingHarness(
         prefix: "/api/v1/stripe",
         createStripe: () => stripe.stripe,
         webhookSecret: "stripeWebhookSecret" in options ? options.stripeWebhookSecret : STRIPE_WEBHOOK_SECRET,
+        ...(options.pricing ? { pricing: options.pricing } : {}),
     });
+    await app.register(pricingRoutes, { prefix: "/api/v1/pricing", ...(options.pricing ? { pricing: options.pricing } : {}) });
     await app.ready();
 
     const tokenFor = (user: { id: string; email: string; role?: string }) =>
@@ -480,6 +520,7 @@ export async function createBillingHarness(
             stripe.state.customersCreated.length = 0;
             stripe.state.sessionsCreated.length = 0;
             stripe.state.retrieveCalls.length = 0;
+            seedPrices(stripe.state.prices);
             stripe.state.down = false;
         },
         async close() {
