@@ -18,6 +18,7 @@ import { authPlugin } from "@plugins/auth.plugin";
 import { errorHandlerPlugin } from "@plugins/error-handler.plugin";
 import { createTestDatabase, type TestDatabase } from "../shopify/shopify.pglite.test-env";
 import { entitlementRoutes } from "../entitlement/entitlement.route";
+import { reportSyncRoutes } from "../report-sync/report-sync.route";
 import { stripeRoutes } from "../stripe/stripe.route";
 import { billingAdminRoutes } from "../billing-admin/billing.route";
 import {
@@ -377,6 +378,7 @@ export async function createBillingHarness(
     const stripe = createFakeStripe();
 
     await app.register(entitlementRoutes, { prefix: "/api/v1/entitlements" });
+    await app.register(reportSyncRoutes, { prefix: "/api/v1" });
     await app.register(revenueCatWebhookRoutes, {
         prefix: "/api/v1/revenuecat",
         webhookAuth: "webhookAuth" in options ? options.webhookAuth : WEBHOOK_AUTH,

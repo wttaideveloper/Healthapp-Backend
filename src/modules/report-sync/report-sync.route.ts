@@ -1,5 +1,6 @@
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import { z } from "zod";
+import { ForbiddenError } from "@core/errors/http-errors";
 
 import {
     deleteBodySchema,
@@ -24,10 +25,12 @@ import {
     applySyncMutations,
     getGroup,
     getReport,
+    getFreePlanReportIdsForUtcDay,
     listGroups,
     listReports,
     pullSyncChanges,
 } from "./report-sync.service";
+import { getEntitlementState, requirePremiumEntitlement } from "@modules/entitlement/entitlement.service";
 
 const privateRateLimit = { rateLimit: { max: 120, timeWindow: "1 minute" } };
 
@@ -45,9 +48,10 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
             },
         },
         async (req, reply) => {
+            const entitlement = await getEntitlementState(app, req.authUser!.sub);
             const result = await applySyncMutations(app.db, req.authUser!.sub, [
                 { ...req.body, type: "report.create" },
-            ]);
+            ], { unlimitedReportCreation: entitlement.hasAccess });
             return reply.status(201).send(result);
         }
     );
@@ -68,7 +72,14 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
                 },
             },
         },
-        async (req) => listReports(app.db, req.authUser!.sub, req.query.limit, req.query.cursor)
+        async (req) => {
+            const userId = req.authUser!.sub;
+            const entitlement = await getEntitlementState(app, userId);
+            const freeReportIds = entitlement.hasAccess
+                ? undefined
+                : await getFreePlanReportIdsForUtcDay(app.db, userId);
+            return listReports(app.db, userId, req.query.limit, req.query.cursor, freeReportIds);
+        }
     );
 
     app.get(
@@ -82,7 +93,17 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
                 response: { 200: reportResponseSchema.extend({ groupIds: z.array(z.string()) }) },
             },
         },
-        async (req) => getReport(app.db, req.authUser!.sub, req.params.id)
+        async (req) => {
+            const userId = req.authUser!.sub;
+            const entitlement = await getEntitlementState(app, userId);
+            if (!entitlement.hasAccess) {
+                const freeReportIds = await getFreePlanReportIdsForUtcDay(app.db, userId);
+                if (!freeReportIds.includes(req.params.id)) {
+                    throw new ForbiddenError("Premium access is required to view report history");
+                }
+            }
+            return getReport(app.db, userId, req.params.id);
+        }
     );
 
     app.patch(
@@ -98,10 +119,12 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
                 response: { 200: syncPushResponseSchema },
             },
         },
-        async (req) =>
-            applySyncMutations(app.db, req.authUser!.sub, [
+        async (req) => {
+            await requirePremiumEntitlement(app, req.authUser!.sub);
+            return applySyncMutations(app.db, req.authUser!.sub, [
                 { ...req.body, type: "report.update", id: req.params.id },
-            ])
+            ], { unlimitedReportCreation: true });
+        }
     );
 
     app.delete(
@@ -119,7 +142,7 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
         async (req) =>
             applySyncMutations(app.db, req.authUser!.sub, [
                 { ...req.body, type: "report.delete", id: req.params.id },
-            ])
+            ], { unlimitedReportCreation: false })
     );
 
     app.post(
@@ -137,7 +160,7 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
         async (req, reply) => {
             const result = await applySyncMutations(app.db, req.authUser!.sub, [
                 { ...req.body, type: "group.create" },
-            ]);
+            ], { unlimitedReportCreation: false });
             return reply.status(201).send(result);
         }
     );
@@ -188,7 +211,7 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
         async (req) =>
             applySyncMutations(app.db, req.authUser!.sub, [
                 { ...req.body, type: "group.update", id: req.params.id },
-            ])
+            ], { unlimitedReportCreation: false })
     );
 
     app.delete(
@@ -206,7 +229,7 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
         async (req) =>
             applySyncMutations(app.db, req.authUser!.sub, [
                 { ...req.body, type: "group.delete", id: req.params.id },
-            ])
+            ], { unlimitedReportCreation: false })
     );
 
     app.put(
@@ -230,7 +253,7 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
                     mutationId: req.body.mutationId,
                     expectedVersion: req.body.expectedVersion,
                 },
-            ])
+            ], { unlimitedReportCreation: false })
     );
 
     app.delete(
@@ -254,7 +277,7 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
                     mutationId: req.body.mutationId,
                     expectedVersion: req.body.expectedVersion,
                 },
-            ])
+            ], { unlimitedReportCreation: false })
     );
 
     app.post(
@@ -269,7 +292,17 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
                 response: { 200: syncPushResponseSchema },
             },
         },
-        async (req) => applySyncMutations(app.db, req.authUser!.sub, req.body.mutations)
+        async (req) => {
+            const mutations = req.body.mutations;
+            const userId = req.authUser!.sub;
+            let unlimitedReportCreation = false;
+            if (mutations.some((mutation) => mutation.type === "report.update")) {
+                unlimitedReportCreation = (await requirePremiumEntitlement(app, userId)).hasAccess;
+            } else if (mutations.some((mutation) => mutation.type === "report.create")) {
+                unlimitedReportCreation = (await getEntitlementState(app, userId)).hasAccess;
+            }
+            return applySyncMutations(app.db, userId, mutations, { unlimitedReportCreation });
+        }
     );
 
     app.get(
@@ -283,6 +316,9 @@ export const reportSyncRoutes: FastifyPluginAsyncZod = async (app) => {
                 response: { 200: syncPullResponseSchema },
             },
         },
-        async (req) => pullSyncChanges(app.db, req.authUser!.sub, req.query.cursor, req.query.limit)
+        async (req) => {
+            await requirePremiumEntitlement(app, req.authUser!.sub);
+            return pullSyncChanges(app.db, req.authUser!.sub, req.query.cursor, req.query.limit);
+        }
     );
 };

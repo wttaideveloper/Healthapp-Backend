@@ -405,3 +405,26 @@ Migration `0006_workspace_entitlements.sql`:
 - Adds `workspace_members`.
 
 Take a database backup before applying this migration in production if old license activation data might need to be archived.
+
+## Backend Premium Operation Enforcement
+
+Premium report operations use the authenticated account ID and the same `getEntitlementState` service as
+`GET /api/v1/entitlements/me`. A missing or invalid session returns 401; an account without current access receives 403.
+Workspace access continues to grant Pro to active members of an active, paid workspace, independent of the member's
+workspace role. Individual Stripe and RevenueCat access follows the provider status, refund/revocation, and paid-through
+rules in the entitlement service.
+
+- `GET /api/v1/reports` and `GET /api/v1/reports/:id`: active Pro users may read report history. Free users may read only
+  reports accepted during the current UTC day under their free allowance.
+- `PATCH /api/v1/reports/:id` and `report.update` in `POST /api/v1/report-sync/mutations`: Pro required.
+- `GET /api/v1/report-sync/changes`: Pro required because it exposes the account's full report history sync stream.
+- `POST /api/v1/reports` and `report.create` in `POST /api/v1/report-sync/mutations`: free users may create at most three
+  reports per UTC day. Premium and active workspace users have no daily cap. The server counts database-stamped mutation
+  receipts while holding the account's report-sync transaction lock. Client status fields and report timestamps do not
+  affect entitlement or quota decisions; replays of an accepted mutation do not consume another slot.
+- Report deletion and report-group operations remain available to authenticated account owners so free users can manage
+  or remove their own data.
+
+CSV export, printing, and report branding are currently implemented in the clients and have no backend operation to
+authorize. The report-history API is protected, but enforcement of those offline/client-side actions would require moving
+the applicable data or work behind server endpoints.

@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import {
     and,
     asc,
+    count,
     desc,
     eq,
+    gte,
     gt,
     inArray,
     isNull,
@@ -24,8 +26,35 @@ import {
     type SelectHealthReportGroup,
     type SelectHealthReportGroupLink,
 } from "@db/schema";
-import { BadRequestError, ConflictError, NotFoundError } from "@core/errors/http-errors";
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@core/errors/http-errors";
 import type { GroupPatch, ReportPatch, SyncMutation } from "./report-sync.schema";
+
+/** Keep in sync with the free plan's published three-assessments-per-day allowance. */
+export const FREE_DAILY_ASSESSMENT_LIMIT = 3;
+
+function utcDayBounds(at: Date): { start: Date; end: Date } {
+    const start = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate()));
+    return { start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000) };
+}
+
+/** IDs accepted under the free daily allowance; receipt timestamps are server-generated. */
+export async function getFreePlanReportIdsForUtcDay(db: DB, userId: string, at = new Date()): Promise<string[]> {
+    const { start, end } = utcDayBounds(at);
+    const receipts = await db
+        .select({ result: healthReportSyncMutations.result })
+        .from(healthReportSyncMutations)
+        .where(
+            and(
+                eq(healthReportSyncMutations.userId, userId),
+                eq(healthReportSyncMutations.operation, "report.create"),
+                gte(healthReportSyncMutations.createdAt, start),
+                lt(healthReportSyncMutations.createdAt, end)
+            )
+        );
+    return receipts
+        .map(({ result }) => (result as { entityId?: unknown }).entityId)
+        .filter((id): id is string => typeof id === "string");
+}
 
 const nextSyncSequence = sql`nextval('health_report_sync_sequence')`;
 
@@ -517,7 +546,12 @@ async function applyOne(tx: DB, userId: string, mutation: SyncMutation): Promise
     }
 }
 
-export async function applySyncMutations(db: DB, userId: string, mutations: SyncMutation[]) {
+export async function applySyncMutations(
+    db: DB,
+    userId: string,
+    mutations: SyncMutation[],
+    authorization: { unlimitedReportCreation: boolean }
+) {
     const uniqueMutationIds = new Set(mutations.map((mutation) => mutation.mutationId));
     if (uniqueMutationIds.size !== mutations.length) {
         throw new BadRequestError("mutationId values must be unique within a batch");
@@ -547,6 +581,27 @@ export async function applySyncMutations(db: DB, userId: string, mutations: Sync
                 }
                 results.push({ ...(receipt.result as MutationResult), replayed: true });
                 continue;
+            }
+
+            if (mutation.type === "report.create" && !authorization.unlimitedReportCreation) {
+                // Receipt.createdAt is assigned by the database when this server accepts a create.
+                // Do not use the report's client-supplied date/createdAt to decide usage: either can
+                // be backdated, while this table is also protected by the per-account transaction lock.
+                const { start: utcDayStart, end: nextUtcDayStart } = utcDayBounds(new Date());
+                const [usage] = await tx
+                    .select({ total: count() })
+                    .from(healthReportSyncMutations)
+                    .where(
+                        and(
+                            eq(healthReportSyncMutations.userId, userId),
+                            eq(healthReportSyncMutations.operation, "report.create"),
+                            gte(healthReportSyncMutations.createdAt, utcDayStart),
+                            lt(healthReportSyncMutations.createdAt, nextUtcDayStart)
+                        )
+                    );
+                if (Number(usage?.total ?? 0) >= FREE_DAILY_ASSESSMENT_LIMIT) {
+                    throw new ForbiddenError("The free plan allows three assessments per UTC day");
+                }
             }
 
             const result = await applyOne(tx, userId, mutation);
@@ -580,7 +635,16 @@ export async function getReport(db: DB, userId: string, id: string) {
     return { ...reportDto(row), groupIds: links.map((link) => link.groupId) };
 }
 
-export async function listReports(db: DB, userId: string, limit: number, cursorValue?: string) {
+export async function listReports(
+    db: DB,
+    userId: string,
+    limit: number,
+    cursorValue?: string,
+    allowedReportIds?: readonly string[]
+) {
+    if (allowedReportIds && allowedReportIds.length === 0) {
+        return { items: [], nextCursor: null };
+    }
     const cursor = decodePageCursor(cursorValue);
     const cursorDate = cursor ? new Date(cursor.createdAt) : null;
     const rows = await db
@@ -590,6 +654,7 @@ export async function listReports(db: DB, userId: string, limit: number, cursorV
             and(
                 eq(healthReports.userId, userId),
                 isNull(healthReports.deletedAt),
+                allowedReportIds ? inArray(healthReports.id, [...allowedReportIds]) : undefined,
                 cursor && cursorDate
                     ? or(
                           lt(healthReports.createdAt, cursorDate),
@@ -760,7 +825,16 @@ export async function pullSyncChanges(db: DB, userId: string, cursorValue: strin
         const hasMore = merged.length > limit;
         const nextCursor = hasMore && page.length ? page[page.length - 1].sequence : snapshot;
         return {
-            changes: page.map(({ kind, data }) => ({ kind, data })),
+            changes: page.map((change) => {
+                switch (change.kind) {
+                    case "report":
+                        return { kind: "report" as const, data: change.data };
+                    case "group":
+                        return { kind: "group" as const, data: change.data };
+                    case "relationship":
+                        return { kind: "relationship" as const, data: change.data };
+                }
+            }),
             nextCursor: nextCursor.toString(),
             hasMore,
         };

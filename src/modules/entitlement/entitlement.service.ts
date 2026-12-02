@@ -5,6 +5,7 @@ import { storeEntitlements, stripeSubscriptions, users, workspaceMembers, worksp
 import { effectiveStatus, hasStoreAccess, paidThrough } from "@modules/revenuecat/revenuecat.model";
 import { isWorkspaceAccessActive } from "@modules/workspace/workspace.util";
 import { AUDIT_ACTIONS, AUDIT_TARGETS, recordAuditEvent } from "@modules/audit/audit.service";
+import { ForbiddenError } from "@core/errors/http-errors";
 
 export type EntitlementSource = "workspace" | "individual_iap" | "individual_stripe" | null;
 
@@ -255,4 +256,16 @@ export async function getEntitlementState(app: FastifyInstance, userId: string):
     }
 
     return { ...NO_ACCESS_ENTITLEMENT };
+}
+
+/**
+ * Require current server-verified premium access for a protected operation.
+ * Identity must come from the authenticated request, never from its body.
+ */
+export async function requirePremiumEntitlement(app: FastifyInstance, userId: string): Promise<EntitlementState> {
+    const entitlement = await getEntitlementState(app, userId);
+    if (!entitlement.hasAccess) {
+        throw new ForbiddenError("Premium access is required for this operation");
+    }
+    return entitlement;
 }
