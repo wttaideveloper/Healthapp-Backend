@@ -21,6 +21,7 @@ export * from "./shopify-orders";
 export * from "./shopify-subscriptions";
 export * from "./audit-logs";
 export * from "./health-reports";
+export * from "./app-update-announcements";
 
 // relations (after tables)
 export * from "./relations";

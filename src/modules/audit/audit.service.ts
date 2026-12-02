@@ -59,6 +59,11 @@ export const AUDIT_ACTIONS = {
     BILLING_BACKFILL_COMPLETED: "billing.backfill_completed",
     BILLING_EXPORT_DOWNLOADED: "billing.export_downloaded",
     BILLING_UNMATCHED_REVIEWED: "billing.unmatched_reviewed",
+
+    APP_UPDATE_CREATED: "app_update.created",
+    APP_UPDATE_UPDATED: "app_update.updated",
+    APP_UPDATE_PUBLISHED: "app_update.published",
+    APP_UPDATE_WITHDRAWN: "app_update.withdrawn",
 } as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[keyof typeof AUDIT_ACTIONS];
@@ -69,6 +74,7 @@ export const AUDIT_TARGETS = {
     USER: "user",
     SESSION: "session",
     BILLING: "billing",
+    APP_UPDATE: "app_update",
 } as const;
 
 export type AuditTargetType = (typeof AUDIT_TARGETS)[keyof typeof AUDIT_TARGETS];

@@ -28,6 +28,7 @@ import { legalRoutes } from "./modules/legal/legal.route";
 import { shopifyOrderPaidWebhookRoutes, shopifyRoutes } from "./modules/shopify/shopify.route";
 import { reportSyncRoutes } from "./modules/report-sync/report-sync.route";
 import { appVersionRoutes } from "./modules/app-version/app-version.route";
+import { appUpdateAdminRoutes } from "./modules/app-version/app-update.admin.route";
 import { pricingRoutes } from "./modules/pricing/pricing.route";
 
 /** Swagger UI is developer tooling: off in production unless explicitly forced on. */
@@ -168,6 +169,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     typedApp.register(adminWorkspaceRoutes, { prefix: "/api/v1/admin" });
     typedApp.register(auditRoutes, { prefix: "/api/v1/admin" });
     typedApp.register(billingAdminRoutes, { prefix: "/api/v1/admin/billing" });
+    typedApp.register(appUpdateAdminRoutes, { prefix: "/api/v1/admin/app-updates" });
     typedApp.register(reportSyncRoutes, { prefix: "/api/v1" });
 
     return app;

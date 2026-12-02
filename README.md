@@ -281,9 +281,20 @@ App updates (public, no authentication):
 
 - `GET /api/v1/app-version/:platform`
 
+App updates (Admin Site, platform administrators only):
+
+- `GET /api/v1/admin/app-updates` (filters: `status`, `platform`, `search`, `page`, `pageSize`)
+- `GET /api/v1/admin/app-updates/options`
+- `POST /api/v1/admin/app-updates` (creates a draft)
+- `GET /api/v1/admin/app-updates/:id`
+- `PATCH /api/v1/admin/app-updates/:id` (drafts only)
+- `POST /api/v1/admin/app-updates/:id/publish`
+- `POST /api/v1/admin/app-updates/:id/withdraw`
+- `GET /api/v1/admin/app-updates/:id/history`
+
 ## App Update Versions
 
-`GET /api/v1/app-version/:platform` tells an app which version is current for its platform. `platform` is one of `android`, `ios`, `windows-store`, `windows-direct`, `macos`, `web`; anything else gets the standard `400` validation error. No token is needed and the answer never depends on an account. Responses carry `Cache-Control: public, max-age=300` and the route is limited to 60 requests per minute per IP.
+`GET /api/v1/app-version/:platform` tells an app which version is current for its platform. `platform` is one of `android`, `ios`, `windows-store`, `windows-direct`, `macos`, `web`; anything else gets the standard `400` validation error. No token is needed and the answer never depends on an account. Responses carry `Cache-Control: public, max-age=60` and the route is limited to 60 requests per minute per IP.
 
 ```json
 {
@@ -316,6 +327,41 @@ Rules:
 - Only set `_LATEST` to a version that is already live in that platform's store or on its download page. Otherwise clients would be told to update to something they cannot get yet.
 - A blank value counts as unset. An invalid value (not `MAJOR.MINOR.PATCH`, a `_MINIMUM` without `_LATEST` or above it, a malformed date or URL) stops the server from starting, like any other invalid variable, so check the values before deploying.
 - Changes take effect after a restart, and reach clients within about 5 minutes of it (the cache lifetime).
+
+### Announcements from the Admin Site (App Updates)
+
+An administrator can publish an update announcement in the Admin Site (**App Updates**) without a deployment or a new app build. While an announcement is **published** for a platform, `GET /api/v1/app-version/:platform` serves it instead of the `APP_VERSION_*` configuration above; once it is **withdrawn** the configuration is served again. The shape stays the same, so apps that already ship the update check work unchanged. An announcement adds fields to the answer:
+
+```json
+{
+  "platform": "android",
+  "latestVersion": "1.0.4",
+  "minimumSupportedVersion": "1.0.3",
+  "updateUrl": "https://play.google.com/store/apps/details?id=com.wtt.healthAge",
+  "releaseNotes": "Important fixes.",
+  "releasedAt": "2026-12-02T10:00:00.000Z",
+  "title": "HealthAge 1.0.4",
+  "updateType": "mandatory",
+  "announcementId": "0b7a7c0e-2a0e-4b87-8b53-0a3c3d5b9b11"
+}
+```
+
+- `updateType` is `optional` (people can dismiss it; there is no minimum) or `mandatory` (anyone below `minimumSupportedVersion` is held at an "Update required" screen). Mandatory is decided by the **minimum**, never merely by the latest version. `minimumSupportedVersion` is only ever served for a mandatory update.
+- `?version=1.0.2` (optional) makes the server compare that installed version too and add `updateAvailable` and `forceUpdate`. Versions are `MAJOR.MINOR.PATCH` and compared as numbers; there is no pre-release or build part, and a `build` parameter is accepted and ignored.
+- The link is the one set for the asking platform. It must be `https`; the web app needs none (it reloads).
+- At most one announcement can be published per platform. Publishing a draft that overlaps a published one is refused (`409 APP_UPDATE_PLATFORM_CONFLICT`, naming the one in the way): withdraw it first. If the database ever held two (a manual change), the most recently published wins.
+- Published and withdrawn announcements cannot be edited. To announce again, duplicate one as a new draft.
+- If the database cannot be read, the configuration is served: an update check never fails because of announcements.
+- Everything an administrator does (create, edit, publish, withdraw) is written to the audit log (`app_update.*`).
+
+Withdrawing takes effect on the next check of each app (within about a minute for the server's cache, then at the app's next check: when it opens, and while a required update is held every few minutes).
+
+**Deploying this feature (migration `0014_app_update_announcements`)** — nothing is run for you:
+
+1. Take a verified backup of the production database first.
+2. The migration is additive (one new table, no existing data touched). It runs with `pnpm db:migrate`, which the container entrypoint runs on start (`RUN_MIGRATIONS=true`), so deploying the new code applies it.
+3. Nothing is published by deploying: the table starts empty and the apps keep getting the `APP_VERSION_*` configuration until an administrator publishes something.
+4. Rollback (only to remove the feature): deploy the previous code, then `BEGIN; DROP TABLE "app_update_announcements"; DELETE FROM "drizzle"."__drizzle_migrations" WHERE "created_at" = 1796342400000; COMMIT;`. The previous code never reads the table, so leaving it in place is also safe.
 
 ## Stripe Setup
 
