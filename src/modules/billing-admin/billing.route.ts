@@ -11,6 +11,7 @@ import {
     getBackfillStatus,
     type BackfillScope,
 } from "@modules/revenuecat/revenuecat.backfill";
+import { stripeSettingsFor } from "@modules/stripe/stripe.mode";
 import {
     csvFilename,
     csvLine,
@@ -175,7 +176,7 @@ export const billingAdminRoutes: FastifyPluginAsyncZod<BillingAdminRouteOptions>
             ...adminOnly,
             schema: { summary: "Subscription and purchase analytics", querystring: summaryQuerySchema },
         },
-        async (req) => getSummary(app.db, req.query)
+        async (req) => getSummary(app.db, req.query, stripeSettingsFor(app))
     );
 
     app.get("/filters", { ...adminOnly, schema: { summary: "Values for the filter dropdowns" } }, async () => listFilterOptions(app.db));
@@ -192,7 +193,7 @@ export const billingAdminRoutes: FastifyPluginAsyncZod<BillingAdminRouteOptions>
                 response: { 200: paged(subscriptionSchema) },
             },
         },
-        async (req) => listSubscriptions(app.db, req.query)
+        async (req) => listSubscriptions(app.db, req.query, stripeSettingsFor(app))
     );
 
     app.get(
@@ -217,7 +218,7 @@ export const billingAdminRoutes: FastifyPluginAsyncZod<BillingAdminRouteOptions>
             });
 
             const lines = [csvLine(SUBSCRIPTION_CSV_HEADERS)];
-            for await (const page of iterateSubscriptions(app.db, filters)) {
+            for await (const page of iterateSubscriptions(app.db, filters, undefined, stripeSettingsFor(app))) {
                 for (const item of page) lines.push(csvLine(subscriptionCsvRow(item)));
             }
             return sendCsv(reply, csvFilename("subscriptions"), lines);
@@ -234,7 +235,7 @@ export const billingAdminRoutes: FastifyPluginAsyncZod<BillingAdminRouteOptions>
             },
         },
         async (req) => {
-            const detail = await getSubscriptionDetail(app.db, req.params.provider, req.params.id);
+            const detail = await getSubscriptionDetail(app.db, req.params.provider, req.params.id, stripeSettingsFor(app));
             if (!detail) throw new NotFoundError("Subscription not found");
             return detail;
         }

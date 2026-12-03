@@ -38,6 +38,12 @@ ADMIN_BOOTSTRAP_TOKEN=optional-recovery-token
 STRIPE_SECRET_KEY=sk_test_or_live_key
 STRIPE_WEBHOOK_SECRET=whsec_from_stripe_webhook_endpoint
 STRIPE_PRICE_ID_ANNUAL=price_id
+# live | test. Unset: live when NODE_ENV=production. See STRIPE_LIVE_MIGRATION.md.
+# STRIPE_MODE=live
+# STRIPE_TEST_ACCESS_SUBSCRIPTION_IDS=
+# Read only by `pnpm stripe:verify`:
+# STRIPE_EXPECTED_ACCOUNT_ID=acct_...
+# STRIPE_EXPECTED_WEBHOOK_URL=https://your-host.example.com/api/v1/stripe/webhook
 # Optional temporary Stripe pricing (off by default). See docs/DYNAMIC_PRICING.md.
 # PRICING_TEMPORARY_ENABLED=false
 # STRIPE_PRICE_ID_ANNUAL_TEMPORARY=price_id_of_the_temporary_price
@@ -379,8 +385,22 @@ Required webhook events:
 - `customer.subscription.deleted`
 - `invoice.paid`
 - `invoice.payment_failed`
+- `charge.refunded` (without it a refund does not end access)
+- `charge.dispute.created` (without it a dispute does not end access)
 
 Use the endpoint signing secret as `STRIPE_WEBHOOK_SECRET`.
+
+### Test mode and Live mode
+
+`STRIPE_MODE` is `live` or `test`; unset, it is `live` when `NODE_ENV=production`. In live mode:
+
+- a Test-mode subscription grants **no Pro access** (Apple, Google, Shopify and workspace access are unaffected). Subscription ids listed in `STRIPE_TEST_ACCESS_SUBSCRIPTION_IDS` are the one exception: they keep access until their stored period end;
+- Test-mode webhook events are recorded as ignored;
+- a Test secret key disables Stripe billing (`503 STRIPE_MISCONFIGURED`) instead of billing in the wrong mode.
+
+A stored Stripe customer that does not exist for the configured key is replaced at that account's next checkout or billing-portal visit (the old id is kept in the audit log). It is never replaced while a live subscription is running under it.
+
+Read-only checks: `pnpm stripe:verify` and `pnpm stripe:report`. The first confirms the key, the account (`STRIPE_EXPECTED_ACCOUNT_ID`), both yearly USD Prices (49.00 and 1.00), that temporary pricing is off, the webhook endpoint's address (`STRIPE_EXPECTED_WEBHOOK_URL`) and events, and the billing portal; in Live mode anything it cannot confirm is a failure. The second says what each stored customer and subscription will do, and fails when a listed test grant would not keep access. A comment after a `STRIPE_` or `PRICING_` value is ignored. Switching modes: [STRIPE_LIVE_MIGRATION.md](STRIPE_LIVE_MIGRATION.md).
 
 After Stripe checkout, frontend should poll `GET /api/v1/entitlements/me` until it returns:
 

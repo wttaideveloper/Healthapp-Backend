@@ -22,6 +22,7 @@ import { reportSyncRoutes } from "../report-sync/report-sync.route";
 import { stripeRoutes } from "../stripe/stripe.route";
 import { pricingRoutes } from "../pricing/pricing.route";
 import type { SubscriptionPricing } from "../pricing/pricing.config";
+import type { StripeSettings } from "../stripe/stripe.mode";
 import { billingAdminRoutes } from "../billing-admin/billing.route";
 import {
     normalizeSubscriber,
@@ -222,6 +223,12 @@ export type FakeStripeState = {
     sessionsCreated: Array<Record<string, unknown>>;
     /** The Stripe Prices that exist in the fake account, by id. */
     prices: Map<string, Record<string, unknown>>;
+    /** Customer ids Stripe answers "No such customer" for (an id from the other mode or another account). */
+    missingCustomers: Set<string>;
+    /** Customer ids Stripe reports as deleted. */
+    deletedCustomers: Set<string>;
+    /** The request options of each customer creation (idempotency key, timeout). */
+    customerCreateOptions: Array<Record<string, unknown>>;
     /** Make Stripe unreachable for API reads. */
     down: boolean;
     retrieveCalls: string[];
@@ -261,9 +268,14 @@ export function createFakeStripe(): { stripe: Stripe; state: FakeStripeState } {
         customersCreated: [],
         sessionsCreated: [],
         prices: new Map(),
+        missingCustomers: new Set(),
+        deletedCustomers: new Set(),
+        customerCreateOptions: [],
         down: false,
         retrieveCalls: [],
     };
+    /** Like Stripe: the same idempotency key answers with the same customer instead of creating another. */
+    const customersByKey = new Map<string, string>();
     seedPrices(state.prices);
     const stripe = new Stripe("sk_test_fake_key_for_tests_only");
     const fake = stripe as unknown as Record<string, unknown>;
@@ -309,10 +321,21 @@ export function createFakeStripe(): { stripe: Stripe; state: FakeStripeState } {
         },
     };
     fake.customers = {
-        create: async (params: Record<string, unknown>) => {
+        create: async (params: Record<string, unknown>, options: Record<string, unknown> = {}) => {
             if (state.down) throw unreachable();
+            const key = typeof options.idempotencyKey === "string" ? options.idempotencyKey : null;
+            state.customerCreateOptions.push(options);
+            const known = key ? customersByKey.get(key) : undefined;
+            if (known && state.customersCreated.length > 0) return { id: known };
             state.customersCreated.push(params);
-            return { id: `cus_${randomUUID().slice(0, 8)}` };
+            const id = `cus_${randomUUID().slice(0, 8)}`;
+            if (key) customersByKey.set(key, id);
+            return { id };
+        },
+        retrieve: async (id: string) => {
+            if (state.down) throw unreachable();
+            if (state.missingCustomers.has(id)) throw Object.assign(new Error(`No such customer: '${id}'`), { code: "resource_missing" });
+            return state.deletedCustomers.has(id) ? { id, deleted: true } : { id };
         },
     };
     fake.checkout = {
@@ -336,6 +359,8 @@ export type StripeSubscriptionInput = {
     latestInvoiceId?: string;
     metadataUserId?: string | null;
     priceId?: string;
+    /** As Stripe reports it. Left out unless a test is about Test mode versus Live mode. */
+    livemode?: boolean;
 };
 
 export function stripeSubscription(input: StripeSubscriptionInput): Stripe.Subscription {
@@ -343,6 +368,7 @@ export function stripeSubscription(input: StripeSubscriptionInput): Stripe.Subsc
     return {
         id: input.id ?? "sub_test_1",
         object: "subscription",
+        ...(input.livemode === undefined ? {} : { livemode: input.livemode }),
         customer: input.customerId,
         status: input.status ?? "active",
         cancel_at_period_end: input.cancelAtPeriodEnd ?? false,
@@ -355,7 +381,7 @@ export function stripeSubscription(input: StripeSubscriptionInput): Stripe.Subsc
 /** Builds a signed Stripe webhook request the way Stripe does. */
 export function signedStripeEvent(
     stripe: Stripe,
-    event: { id?: string; type: string; object: unknown; created?: number }
+    event: { id?: string; type: string; object: unknown; created?: number; livemode?: boolean }
 ): { payload: string; signature: string } {
     const payload = JSON.stringify({
         id: event.id ?? `evt_${randomUUID().slice(0, 12)}`,
@@ -363,6 +389,7 @@ export function signedStripeEvent(
         type: event.type,
         created: event.created ?? Math.floor(Date.now() / 1000),
         data: { object: event.object },
+        ...(event.livemode === undefined ? {} : { livemode: event.livemode }),
     });
     const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: STRIPE_WEBHOOK_SECRET });
     return { payload, signature };
@@ -396,7 +423,7 @@ export type BillingHarness = {
 };
 
 export async function createBillingHarness(
-    options: { webhookAuth?: string | undefined; stripeWebhookSecret?: string | undefined; pricing?: SubscriptionPricing } = {}
+    options: { webhookAuth?: string | undefined; stripeWebhookSecret?: string | undefined; pricing?: SubscriptionPricing; stripe?: StripeSettings } = {}
 ): Promise<BillingHarness> {
     const database = await createTestDatabase();
     const logLines: string[] = [];
@@ -408,6 +435,8 @@ export async function createBillingHarness(
     await app.register(fastifyRawBody, { field: "rawBody", global: false, runFirst: true, encoding: false });
 
     app.decorate("db", database.db);
+    // Without it the environment's settings apply: Test mode under the tests.
+    if (options.stripe) app.decorate("stripeSettings", options.stripe);
     await app.register(authPlugin);
     await app.register(errorHandlerPlugin);
 
@@ -521,6 +550,9 @@ export async function createBillingHarness(
             stripe.state.sessionsCreated.length = 0;
             stripe.state.retrieveCalls.length = 0;
             seedPrices(stripe.state.prices);
+            stripe.state.missingCustomers.clear();
+            stripe.state.deletedCustomers.clear();
+            stripe.state.customerCreateOptions.length = 0;
             stripe.state.down = false;
         },
         async close() {

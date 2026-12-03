@@ -3,6 +3,7 @@ import z from "zod";
 
 import type { DB } from "@db/index";
 import { trimDecimal } from "./billing.money";
+import { defaultStripeSettings, type StripeSettings } from "@modules/stripe/stripe.mode";
 
 /**
  * Read side of the admin "Subscriptions & Purchases" module.
@@ -251,7 +252,7 @@ export function subscriptionDto(row: Row) {
         platform: row.platform as string,
         status: row.status as string,
         providerStatus: (row.provider_status as string | null) ?? null,
-        hasAccess: Boolean(row.has_access),
+        hasAccess: Boolean(row.effective_access ?? row.has_access),
         purchasedAt: toIso(row.purchased_at),
         expiresAt: toIso(row.expires_at),
         cancelledAt: toIso(row.cancelled_at),
@@ -308,14 +309,31 @@ export function transactionDto(row: Row) {
 /* Queries                                                                                                        */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-export async function listSubscriptions(db: DB, query: SubscriptionListQuery) {
+/**
+ * The subscriptions view, as `o`, with `effective_access`: what the access check actually grants on this server. On a live
+ * server a Stripe Test-mode subscription grants nothing unless it is a listed test grant (see stripe.mode.ts and
+ * entitlement.service.ts), so the console must not say it has access.
+ */
+function subscriptionSource(stripe: StripeSettings): SQL {
+    let access: SQL = sql`v.has_access`;
+    if (stripe.mode === "live") {
+        const granted = [...stripe.testAccessSubscriptionIds];
+        const grant: SQL = granted.length
+            ? sql`(v.provider_subscription_id IN (${sql.join(granted.map((id) => sql`${id}`), sql`, `)}) AND v.expires_at IS NOT NULL)`
+            : sql`false`;
+        access = sql`(v.has_access AND (v.provider <> 'stripe' OR NOT v.is_sandbox OR ${grant}))`;
+    }
+    return sql`(SELECT v.*, ${access} AS effective_access FROM admin_subscription_overview v) o`;
+}
+
+export async function listSubscriptions(db: DB, query: SubscriptionListQuery, stripe: StripeSettings = defaultStripeSettings()) {
     const where = whereOf(subscriptionConditions(query));
     const offset = (query.page - 1) * query.pageSize;
 
     const [countResult, pageResult] = await Promise.all([
         db.execute(sql`SELECT count(*)::int AS total FROM admin_subscription_overview o ${where}`),
         db.execute(sql`
-            SELECT o.* FROM admin_subscription_overview o ${where}
+            SELECT o.* FROM ${subscriptionSource(stripe)} ${where}
             ORDER BY ${SUBSCRIPTION_ORDER[query.sort]}
             LIMIT ${query.pageSize} OFFSET ${offset}`),
     ]);
@@ -329,12 +347,17 @@ export async function listSubscriptions(db: DB, query: SubscriptionListQuery) {
 }
 
 /** Every row of a filter, in pages, for the CSV export. Stops once `limit` is reached. */
-export async function* iterateSubscriptions(db: DB, filters: SubscriptionFilters, sort: (typeof SUBSCRIPTION_SORTS)[number] = "purchased_desc") {
+export async function* iterateSubscriptions(
+    db: DB,
+    filters: SubscriptionFilters,
+    sort: (typeof SUBSCRIPTION_SORTS)[number] = "purchased_desc",
+    stripe: StripeSettings = defaultStripeSettings()
+) {
     const where = whereOf(subscriptionConditions(filters));
     const size = 1000;
     for (let offset = 0; ; offset += size) {
         const rows = rowsOf(
-            await db.execute(sql`SELECT o.* FROM admin_subscription_overview o ${where} ORDER BY ${SUBSCRIPTION_ORDER[sort]} LIMIT ${size} OFFSET ${offset}`)
+            await db.execute(sql`SELECT o.* FROM ${subscriptionSource(stripe)} ${where} ORDER BY ${SUBSCRIPTION_ORDER[sort]} LIMIT ${size} OFFSET ${offset}`)
         );
         if (rows.length === 0) return;
         yield rows.map(subscriptionDto);
@@ -398,8 +421,8 @@ export async function listFilterOptions(db: DB) {
     return { products: rows.map((row) => row.product_id as string) };
 }
 
-export async function getSubscriptionDetail(db: DB, provider: (typeof PROVIDERS)[number], id: string) {
-    const rows = rowsOf(await db.execute(sql`SELECT o.* FROM admin_subscription_overview o WHERE o.provider = ${provider} AND o.record_id = ${id}::uuid`));
+export async function getSubscriptionDetail(db: DB, provider: (typeof PROVIDERS)[number], id: string, stripe: StripeSettings = defaultStripeSettings()) {
+    const rows = rowsOf(await db.execute(sql`SELECT o.* FROM ${subscriptionSource(stripe)} WHERE o.provider = ${provider} AND o.record_id = ${id}::uuid`));
     const row = rows[0];
     if (!row) return null;
     const subscription = subscriptionDto(row);
@@ -463,7 +486,7 @@ export async function getSubscriptionDetail(db: DB, provider: (typeof PROVIDERS)
 
 const PAYMENT_KINDS_SQL = sql`('initial_purchase', 'renewal', 'purchase')`;
 
-export async function getSummary(db: DB, query: SummaryQuery) {
+export async function getSummary(db: DB, query: SummaryQuery, stripe: StripeSettings = defaultStripeSettings()) {
     // Subscriptions are a snapshot of now (a date range does not apply to "who is subscribed today").
     const subscriptionConditionsList: SQL[] = [];
     if (query.provider) subscriptionConditionsList.push(sql`o.provider = ${query.provider}`);
@@ -473,22 +496,22 @@ export async function getSummary(db: DB, query: SummaryQuery) {
     const subs = rowsOf(
         await db.execute(sql`
             SELECT count(*)::int AS total,
-                   count(*) FILTER (WHERE o.has_access)::int AS active,
+                   count(*) FILTER (WHERE o.effective_access)::int AS active,
                    count(*) FILTER (WHERE o.status = 'trialing')::int AS trialing,
                    count(*) FILTER (WHERE o.status = 'cancelled')::int AS cancelled_with_access,
                    count(*) FILTER (WHERE o.status = 'expired')::int AS expired,
                    count(*) FILTER (WHERE o.status = 'refunded')::int AS refunded,
                    count(*) FILTER (WHERE o.status = 'revoked')::int AS revoked,
                    count(*) FILTER (WHERE o.status IN ('billing_issue', 'grace_period'))::int AS billing_issue
-            FROM admin_subscription_overview o ${whereOf(subscriptionConditionsList)}`)
+            FROM ${subscriptionSource(stripe)} ${whereOf(subscriptionConditionsList)}`)
     )[0] ?? {};
 
     const breakdown = rowsOf(
         await db.execute(sql`
             SELECT o.provider, o.platform,
                    count(*)::int AS total,
-                   count(*) FILTER (WHERE o.has_access)::int AS active
-            FROM admin_subscription_overview o ${whereOf(subscriptionConditionsList)}
+                   count(*) FILTER (WHERE o.effective_access)::int AS active
+            FROM ${subscriptionSource(stripe)} ${whereOf(subscriptionConditionsList)}
             GROUP BY o.provider, o.platform ORDER BY o.provider, o.platform`)
     );
 

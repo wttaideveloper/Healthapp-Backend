@@ -1,5 +1,7 @@
 import z from 'zod';
 
+import { settingValue } from './setting-value';
+
 /**
  * App versions: MAJOR.MINOR.PATCH, digits only (at most 9 per part), no leading zeros, no
  * pre-release or build suffix. Shared with src/modules/app-version.
@@ -12,6 +14,10 @@ const blankAsUnset = (value: unknown) => {
     const trimmed = value.trim();
     return trimmed === '' ? undefined : trimmed;
 };
+
+/** A STRIPE_* or PRICING_* value: without a trailing comment (see setting-value.ts); blank counts as unset. */
+const stripeSetting = <T extends z.ZodType>(schema: T) =>
+    z.preprocess((value) => (typeof value === 'string' ? blankAsUnset(settingValue(value)) : value), schema);
 
 const optionalAppVersion = () =>
     z.preprocess(
@@ -105,10 +111,28 @@ const envSchema = z.object({
     APP_VERSION_WEB_RELEASED_AT: optionalReleaseDate(),
     ADMIN_EMAILS: z.string().optional(),
     ADMIN_BOOTSTRAP_TOKEN: z.string().optional(),
-    STRIPE_SECRET_KEY: z.string().min(1).optional(),
-    STRIPE_WEBHOOK_SECRET: z.string().min(1).optional(),
+    STRIPE_SECRET_KEY: stripeSetting(z.string().min(1).optional()),
+    STRIPE_WEBHOOK_SECRET: stripeSetting(z.string().min(1).optional()),
+    /*
+     * Which Stripe mode this server runs in (see src/modules/stripe/stripe.mode.ts and STRIPE_LIVE_MIGRATION.md):
+     *   STRIPE_MODE                          "live" or "test". Unset: "live" when NODE_ENV=production, "test" otherwise.
+     *                                        In live mode a Test-mode subscription grants no Pro access, Test-mode webhook
+     *                                        events are ignored, and a secret key of the other mode disables Stripe billing.
+     *   STRIPE_TEST_ACCESS_SUBSCRIPTION_IDS  comma-separated Stripe subscription ids (sub_...) of Test-mode subscriptions
+     *                                        that keep Pro access in live mode until their stored period end. Empty by default.
+     * Read as plain text: a mistake here never stops the server from starting; it is logged and the safe value is used.
+     */
+    STRIPE_MODE: stripeSetting(z.string().max(16).optional()),
+    STRIPE_TEST_ACCESS_SUBSCRIPTION_IDS: stripeSetting(z.string().max(4000).optional()),
+    /*
+     * Used only by `pnpm stripe:verify`, never by the running server. Not secrets.
+     *   STRIPE_EXPECTED_ACCOUNT_ID   the account (acct_...) the secret key must belong to.
+     *   STRIPE_EXPECTED_WEBHOOK_URL  the full address of the webhook endpoint Stripe must be sending to.
+     */
+    STRIPE_EXPECTED_ACCOUNT_ID: stripeSetting(z.string().max(255).optional()),
+    STRIPE_EXPECTED_WEBHOOK_URL: stripeSetting(z.string().max(2048).optional()),
     /** The regular annual Stripe Price (see src/modules/pricing). */
-    STRIPE_PRICE_ID_ANNUAL: z.string().min(1).optional(),
+    STRIPE_PRICE_ID_ANNUAL: stripeSetting(z.string().min(1).optional()),
     /*
      * Temporary annual pricing for the Stripe web / desktop checkout (see src/modules/pricing and docs/DYNAMIC_PRICING.md).
      * Never applies to Apple or Google in-app purchases: those are charged at the store's own price.
@@ -119,13 +143,13 @@ const envSchema = z.object({
      * These are read as plain text on purpose: a mistake in them never stops the server from starting. The pricing module
      * checks them, falls back to the regular price and logs which variable is wrong.
      */
-    PRICING_TEMPORARY_ENABLED: z.preprocess(blankAsUnset, z.string().max(64).optional()),
-    STRIPE_PRICE_ID_ANNUAL_TEMPORARY: z.preprocess(blankAsUnset, z.string().max(255).optional()),
-    PRICING_ANNUAL_REGULAR_AMOUNT: z.preprocess(blankAsUnset, z.string().max(64).optional()),
-    PRICING_ANNUAL_TEMPORARY_AMOUNT: z.preprocess(blankAsUnset, z.string().max(64).optional()),
-    STRIPE_SUCCESS_URL: z.url().optional(),
-    STRIPE_CANCEL_URL: z.url().optional(),
-    STRIPE_BILLING_PORTAL_RETURN_URL: z.url().optional(),
+    PRICING_TEMPORARY_ENABLED: stripeSetting(z.string().max(64).optional()),
+    STRIPE_PRICE_ID_ANNUAL_TEMPORARY: stripeSetting(z.string().max(255).optional()),
+    PRICING_ANNUAL_REGULAR_AMOUNT: stripeSetting(z.string().max(64).optional()),
+    PRICING_ANNUAL_TEMPORARY_AMOUNT: stripeSetting(z.string().max(64).optional()),
+    STRIPE_SUCCESS_URL: stripeSetting(z.url().optional()),
+    STRIPE_CANCEL_URL: stripeSetting(z.url().optional()),
+    STRIPE_BILLING_PORTAL_RETURN_URL: stripeSetting(z.url().optional()),
     /*
      * RevenueCat (App Store / Google Play subscriptions). The backend is the authority on Pro access:
      *   REVENUECAT_WEBHOOK_AUTH      the exact value of the "Authorization header" configured on the RevenueCat webhook

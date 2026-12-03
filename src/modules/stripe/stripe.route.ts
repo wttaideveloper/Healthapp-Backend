@@ -1,13 +1,14 @@
 import { eq, isNull, lte, or, sql } from "drizzle-orm";
-import { FastifyInstance } from "fastify";
+import { FastifyInstance, FastifyRequest } from "fastify";
 import Stripe from "stripe";
 import z from "zod";
 import { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 
 import { env } from "@config/env";
-import { BadRequestError, ConflictError, NotFoundError, ServiceUnavailableError } from "@core/errors/http-errors";
+import { BadRequestError, ConflictError, ServiceUnavailableError } from "@core/errors/http-errors";
 import { billingEvents, stripeCustomers, stripeSubscriptions, users } from "@db/schema";
 import { getEntitlementState } from "@modules/entitlement/entitlement.service";
+import { auditActorFromRequest } from "@modules/audit/audit.service";
 import { stripeInvoiceTransaction, stripeRefundTransaction } from "@modules/billing-admin/billing.drafts";
 import { recordTransaction } from "@modules/billing-admin/billing.transactions";
 import {
@@ -18,6 +19,8 @@ import {
     type SubscriptionPricing,
 } from "@modules/pricing/pricing.config";
 import { findStripePriceProblems } from "@modules/pricing/pricing.stripe";
+import { ensureStripeCustomer } from "@modules/stripe/stripe.customers";
+import { eventBelongsToMode, stripeSettingsFor, type StripeSettings } from "@modules/stripe/stripe.mode";
 
 const stripeCheckoutBodySchema = z.object({
     /**
@@ -86,55 +89,33 @@ function resolvePortalReturnUrl(inputReturnUrl?: string): string {
     return returnUrl;
 }
 
-/**
- * The customer <-> account binding is created here, server-side, for the AUTHENTICATED user, and is never changed by a
- * webhook afterwards (see resolveStripeAccount). One customer per account, one account per customer: both are unique.
+/*
+ * The customer <-> account binding is made server-side, for the AUTHENTICATED user (stripe.customers.ts, which also
+ * replaces a binding that no longer exists for the configured key). A webhook never changes it (see resolveStripeAccount).
+ * One customer per account, one account per customer: both are unique.
  */
-async function getOrCreateStripeCustomerId(
-    app: FastifyInstance,
-    stripe: Stripe,
-    userId: string
-): Promise<string> {
-    const [user] = await app.db.select().from(users).where(eq(users.id, userId)).limit(1);
-    if (!user) {
-        throw new NotFoundError("User not found");
+
+/** A server whose key does not fit its mode takes no billing action at all, rather than acting in the wrong Stripe mode. */
+function assertStripeUsable(settings: StripeSettings): void {
+    if (settings.keyProblem) {
+        throw new ServiceUnavailableError("STRIPE_MISCONFIGURED", "Billing is temporarily unavailable. Please try again later.");
     }
+}
 
-    const [existingCustomer] = await app.db
-        .select()
-        .from(stripeCustomers)
-        .where(eq(stripeCustomers.userId, userId))
-        .limit(1);
-
-    if (existingCustomer) {
-        return existingCustomer.stripeCustomerId;
+/**
+ * Stripe's own error text names ids, modes and sometimes part of a key. It goes to the server log; the person is told only
+ * that billing is unavailable.
+ */
+async function withoutProviderDetails<T>(req: FastifyRequest, action: () => Promise<T>): Promise<T> {
+    try {
+        return await action();
+    } catch (error) {
+        if (error instanceof Stripe.errors.StripeError) {
+            req.log.error({ stripe: { type: error.type, code: error.code, message: error.message } }, "Stripe request failed");
+            throw new ServiceUnavailableError("BILLING_PROVIDER_ERROR", "Billing is temporarily unavailable. Please try again later.");
+        }
+        throw error;
     }
-
-    const customer = await stripe.customers.create(
-        {
-            email: user.email,
-            name: user.name,
-            metadata: {
-                userId: user.id,
-                provider: "stripe",
-            },
-        },
-        // Two simultaneous requests for the same account get the same Stripe customer, not two.
-        { idempotencyKey: `healthage-customer-${user.id}` }
-    );
-
-    await app.db
-        .insert(stripeCustomers)
-        .values({ userId: user.id, stripeCustomerId: customer.id })
-        .onConflictDoNothing();
-
-    // Whoever won the race, the stored binding is the one used.
-    const [bound] = await app.db
-        .select({ stripeCustomerId: stripeCustomers.stripeCustomerId })
-        .from(stripeCustomers)
-        .where(eq(stripeCustomers.userId, user.id))
-        .limit(1);
-    return bound?.stripeCustomerId ?? customer.id;
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -479,6 +460,12 @@ async function applyStripePlan(
 export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (app, options) => {
     const createStripe = options.createStripe ?? createDefaultStripeClient;
     const webhookSecret = "webhookSecret" in options ? options.webhookSecret : env.STRIPE_WEBHOOK_SECRET;
+    const settings = stripeSettingsFor(app);
+    // Said once at start-up: which mode this server bills in, and anything wrong with its settings (never a value).
+    app.log.info({ stripeMode: settings.mode, testAccessGrants: settings.testAccessSubscriptionIds.size }, "Stripe mode");
+    if (settings.problems.length > 0) {
+        app.log.error({ problems: settings.problems }, "Stripe configuration problem");
+    }
     // The same resolution the public pricing endpoint serves, so what is displayed is what is selected here.
     const pricing = options.pricing ?? resolveSubscriptionPricing(readPricingSettings());
 
@@ -498,14 +485,16 @@ export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (ap
                 },
             },
         },
-        async (req) => {
+        async (req) => withoutProviderDetails(req, async () => {
+            assertStripeUsable(settings);
             const stripe = createStripe();
 
             // Identity comes from the access token only. A guest cannot reach this handler (app.authenticate).
             const userId = req.authUser!.sub;
 
             // Never charge someone who already has an individual subscription: that is how people end up paying twice.
-            const current = await getEntitlementState(app, userId);
+            // A test grant is not a purchase, so it does not stand in the way of buying one.
+            const current = await getEntitlementState(app, userId, { includeTestGrants: false });
             if (current.hasAccess && current.source !== "workspace") {
                 throw new ConflictError("You already have an active subscription.", { code: "ALREADY_SUBSCRIBED" });
             }
@@ -538,8 +527,11 @@ export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (ap
                 throw new ServiceUnavailableError("PRICING_MISCONFIGURED", "Checkout is temporarily unavailable. Please try again later.");
             }
 
-            const stripeCustomerId = await getOrCreateStripeCustomerId(app, stripe, userId);
             const { successUrl, cancelUrl } = resolveCheckoutUrls(req.body.successUrl, req.body.cancelUrl);
+            const stripeCustomerId = await ensureStripeCustomer(
+                { db: app.db, stripe, log: req.log, actor: auditActorFromRequest(req), mode: settings.mode },
+                userId
+            );
 
             const session = await stripe.checkout.sessions.create({
                 mode: "subscription",
@@ -570,7 +562,7 @@ export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (ap
                 ok: true as const,
                 url: session.url,
             };
-        }
+        })
     );
 
     app.post(
@@ -589,12 +581,16 @@ export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (ap
                 },
             },
         },
-        async (req) => {
+        async (req) => withoutProviderDetails(req, async () => {
+            assertStripeUsable(settings);
             const stripe = createStripe();
 
             const userId = req.authUser!.sub;
-            const stripeCustomerId = await getOrCreateStripeCustomerId(app, stripe, userId);
             const returnUrl = resolvePortalReturnUrl(req.body.returnUrl);
+            const stripeCustomerId = await ensureStripeCustomer(
+                { db: app.db, stripe, log: req.log, actor: auditActorFromRequest(req), mode: settings.mode },
+                userId
+            );
 
             const session = await stripe.billingPortal.sessions.create({
                 customer: stripeCustomerId,
@@ -605,7 +601,7 @@ export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (ap
                 ok: true as const,
                 url: session.url,
             };
-        }
+        })
     );
 
     app.post(
@@ -627,6 +623,8 @@ export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (ap
             if (!webhookSecret) {
                 throw new BadRequestError("Stripe is not configured: missing STRIPE_WEBHOOK_SECRET");
             }
+            // A 503 makes Stripe deliver again later, so nothing is lost while the configuration is wrong.
+            assertStripeUsable(settings);
 
             const stripe = createStripe();
             const signature = req.headers["stripe-signature"];
@@ -649,7 +647,10 @@ export const stripeRoutes: FastifyPluginAsyncZod<StripeRouteOptions> = async (ap
 
             // Anything that needs Stripe is fetched first, outside the transaction. If Stripe is unreachable this throws,
             // the answer is a 5xx and Stripe retries; nothing has been recorded as handled.
-            const plan = await planStripeEvent(stripe, event);
+            // An event from the other Stripe mode is recorded as ignored and changes nothing.
+            const plan: StripePlan = eventBelongsToMode(settings.mode, event.livemode)
+                ? await planStripeEvent(stripe, event)
+                : { kind: "ignore", detail: "other_stripe_mode" };
             const outcome = await applyStripePlan(app, event, plan);
 
             req.log.info(

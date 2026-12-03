@@ -5,6 +5,7 @@ import { storeEntitlements, stripeSubscriptions, users, workspaceMembers, worksp
 import { effectiveStatus, hasStoreAccess, paidThrough } from "@modules/revenuecat/revenuecat.model";
 import { isWorkspaceAccessActive } from "@modules/workspace/workspace.util";
 import { AUDIT_ACTIONS, AUDIT_TARGETS, recordAuditEvent } from "@modules/audit/audit.service";
+import { stripeSettingsFor, stripeStanding } from "@modules/stripe/stripe.mode";
 import { ForbiddenError } from "@core/errors/http-errors";
 
 export type EntitlementSource = "workspace" | "individual_iap" | "individual_stripe" | null;
@@ -148,7 +149,16 @@ export const NO_ACCESS_ENTITLEMENT: EntitlementState = {
     individual: null,
 };
 
-export async function getEntitlementState(app: FastifyInstance, userId: string): Promise<EntitlementState> {
+export type EntitlementOptions = {
+    /**
+     * false: ignore Stripe test grants (STRIPE_TEST_ACCESS_SUBSCRIPTION_IDS). The checkout uses it, so the API does not
+     * refuse a purchase because of one. (The apps still show such a person as Pro and offer no Subscribe button.)
+     * Everything else counts them.
+     */
+    includeTestGrants?: boolean;
+};
+
+export async function getEntitlementState(app: FastifyInstance, userId: string, options: EntitlementOptions = {}): Promise<EntitlementState> {
     const now = new Date();
 
     const [account] = await app.db
@@ -234,17 +244,30 @@ export async function getEntitlementState(app: FastifyInstance, userId: string):
         };
     }
 
-    const stripeSubscription = stripeRows
+    // In live mode a Test-mode subscription grants nothing, unless it is listed as a test grant (see stripe.mode.ts).
+    const stripeSettings = stripeSettingsFor(app);
+    const stripeCandidate = stripeRows
         .filter((row) => isStripeSubscriptionActive(row.status, row.currentPeriodEnd, row.providerStatus, now))
-        .sort((left, right) => latestEnd(right.currentPeriodEnd) - latestEnd(left.currentPeriodEnd))[0];
+        .map((row) => ({ row, standing: stripeStanding(stripeSettings, row) }))
+        .filter(({ standing }) => standing === "normal" || (standing === "test_grant" && options.includeTestGrants !== false))
+        // A real subscription is always preferred to a test grant; otherwise the one that ends last.
+        .sort((left, right) =>
+            left.standing === right.standing
+                ? latestEnd(right.row.currentPeriodEnd) - latestEnd(left.row.currentPeriodEnd)
+                : left.standing === "normal"
+                  ? -1
+                  : 1
+        )[0];
 
-    if (stripeSubscription) {
+    if (stripeCandidate) {
+        const stripeSubscription = stripeCandidate.row;
         return {
             hasAccess: true,
             source: "individual_stripe",
             expiresAt: stripeSubscription.currentPeriodEnd?.toISOString() ?? null,
             providerStatus: stripeSubscription.providerStatus ?? stripeSubscription.status,
-            autoRenewing: stripeSubscription.autoRenewing,
+            // A test grant simply runs out: this server hears nothing more about it, so it must not claim to renew.
+            autoRenewing: stripeCandidate.standing === "test_grant" ? false : stripeSubscription.autoRenewing,
             workspace: null,
             individual: {
                 provider: "stripe",

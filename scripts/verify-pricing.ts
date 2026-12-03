@@ -9,11 +9,12 @@
  */
 import Stripe from "stripe";
 
+import { env } from "../src/config/env";
 import { readPricingSettings, resolveSubscriptionPricing } from "../src/modules/pricing/pricing.config";
 import { verifyConfiguredPrices } from "../src/modules/pricing/pricing.stripe";
 
 async function main() {
-    const key = process.env.STRIPE_SECRET_KEY;
+    const key = env.STRIPE_SECRET_KEY;
     if (!key) {
         console.error("STRIPE_SECRET_KEY is not set.");
         process.exit(1);

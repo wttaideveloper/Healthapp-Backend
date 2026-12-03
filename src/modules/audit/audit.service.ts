@@ -60,6 +60,9 @@ export const AUDIT_ACTIONS = {
     BILLING_EXPORT_DOWNLOADED: "billing.export_downloaded",
     BILLING_UNMATCHED_REVIEWED: "billing.unmatched_reviewed",
 
+    /** A stored Stripe customer no longer existed for the configured key and a new one took its place. Keeps the old id. */
+    STRIPE_CUSTOMER_REPLACED: "billing.stripe_customer_replaced",
+
     APP_UPDATE_CREATED: "app_update.created",
     APP_UPDATE_UPDATED: "app_update.updated",
     APP_UPDATE_PUBLISHED: "app_update.published",

@@ -3,6 +3,8 @@ dist/
 build/
 request/
 .env
+# Prepared Stripe settings and .env copies hold live secrets too.
+.env.*
 .DS_Store
 *.log
 *.pem
