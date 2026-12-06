@@ -31,6 +31,7 @@ import {
 import { readOrdersCsv } from "./orders-csv.ts";
 import { ELIGIBLE_PRODUCTS } from "./product-eligibility.ts";
 import { buildPurchaseIndex, buildPurchaseSummary, purchaseLine } from "./purchase-summary.ts";
+import { EXPORT_CSV } from "./fixtures/export-csv.ts";
 
 // ---------------------------------------------------------------------------
 // Fixtures: fictional customers only
@@ -150,7 +151,7 @@ describe("onboarding email: product-to-template mapping", () => {
     });
 
     it("every customer in the real export gets the template their SKU-derived products call for", () => {
-        const plan = buildMigrationPlan(readOrdersCsv(resolve(process.cwd(), "orders_export_1.csv")));
+        const plan = buildMigrationPlan(readOrdersCsv(EXPORT_CSV));
         const ready = plan.customers.filter((customer) => customer.status === "ready_create_workspace");
         assert.ok(ready.length > 0);
         const seen = new Set<EmailTemplateKind>();
@@ -979,7 +980,7 @@ describe("onboarding email: the mobile app flow it describes exists", { skip: !h
 // ---------------------------------------------------------------------------
 
 describe("purchase summary (the migration plan, in the email's terms)", () => {
-    const plan = buildMigrationPlan(readOrdersCsv(resolve(process.cwd(), "orders_export_1.csv")));
+    const plan = buildMigrationPlan(readOrdersCsv(EXPORT_CSV));
     const ready = plan.customers.filter((customer) => customer.status === "ready_create_workspace");
 
     it("for every migratable customer in the real export, the email's license count IS the migration's license count", () => {

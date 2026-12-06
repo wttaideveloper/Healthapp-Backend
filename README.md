@@ -612,13 +612,21 @@ are sent late when the new code returns). Roll back the **schema** only if you m
    COMMIT;
    ```
 
-   Drizzle only compares the **newest** row of `drizzle.__drizzle_migrations` with each migration's timestamp. If that row is left in
-   place, a later deploy **skips** migration 0010, the columns never return, and every paid order fails.
+   Drizzle only compares the **newest** row of `drizzle.__drizzle_migrations` with each migration's timestamp. While 0010 is the newest
+   recorded migration (its `created_at`, 1794268800000, is the largest in that table) and its row is left in place, a later deploy
+   **skips** migration 0010, the columns never return, and every paid order fails.
+
+   **Once a later migration is recorded (0011 onwards), the `DELETE` is no longer what brings the columns back.** The newest row is then a
+   later one, so drizzle treats 0010 as applied whatever its own row says, and no deploy re-applies it. After such a rollback, go forward by
+   running the statements of `migrations/0010_shopify_purchase_email_outbox.sql` yourself, as one transaction, **before** deploying the new
+   code (for example `psql --single-transaction -f migrations/0010_shopify_purchase_email_outbox.sql`).
 4. **Verify:** `SELECT column_name FROM information_schema.columns WHERE table_name = 'shopify_orders' AND column_name LIKE 'purchase_email_%';`
    returns no rows, and `SELECT 1 FROM drizzle.__drizzle_migrations WHERE created_at = 1794268800000;` returns no rows.
-5. **If you forgot the `DELETE`** and the columns are already gone: run only that `DELETE`, then deploy again.
+5. **If you forgot the `DELETE`** and the columns are already gone, while 0010 is still the newest recorded migration: run only that
+   `DELETE`, then deploy again. If a later migration is recorded, run the migration file by hand instead, as described above.
 
-To go forward again, deploy the new code: the container start applies the migration (below).
+To go forward again while 0010 is the newest recorded migration, deploy the new code: the container start applies the migration (below).
+Otherwise run the migration file by hand first, as described in step 3.
 
 ### Deploying
 

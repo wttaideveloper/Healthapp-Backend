@@ -26,7 +26,8 @@ const MIGRATIONS_DIR = path.resolve(__dirname, "../../../migrations");
 const TAG = "0010_shopify_purchase_email_outbox";
 const SQL_FILE = path.join(MIGRATIONS_DIR, `${TAG}.sql`);
 
-const migrationSql = (): string => fs.readFileSync(SQL_FILE, "utf8");
+/** A checkout on Windows can give the file CRLF line endings; the statements are the same. */
+const migrationSql = (): string => fs.readFileSync(SQL_FILE, "utf8").replace(/\r\n/g, "\n");
 const statementsOf = (text: string): string[] =>
     text
         .split("--> statement-breakpoint")
@@ -50,9 +51,10 @@ describe("migration 0010: files and journal", () => {
         entries: Array<{ idx: number; when: number; tag: string }>;
     };
 
-    it("is the last journal entry, with a timestamp later than every earlier one (drizzle skips an older one)", () => {
-        const last = journal.entries[journal.entries.length - 1]!;
-        assert.equal(last.tag, TAG);
+    it("is in the journal, with a timestamp later than every earlier one (drizzle skips an older one), and later migrations follow in order", () => {
+        const position = journal.entries.findIndex((entry) => entry.tag === TAG);
+        assert.ok(position > 0, "0010 is journalled after the migrations it builds on");
+        assert.equal(journal.entries[position]!.idx, position);
         for (let index = 1; index < journal.entries.length; index += 1) {
             assert.ok(journal.entries[index]!.when > journal.entries[index - 1]!.when, `${journal.entries[index]!.tag} is later than ${journal.entries[index - 1]!.tag}`);
             assert.equal(journal.entries[index]!.idx, journal.entries[index - 1]!.idx + 1);

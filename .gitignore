@@ -15,3 +15,11 @@ frontend/
 
 # Migration dry-run output contains customer names and email addresses.
 migration-reports/
+
+# Customer exports and database dumps must never be committed (see scripts/check-sensitive-files.cjs).
+*.csv
+*.tsv
+*.dump
+*.sql.gz
+*.bak
+!**/fixtures/*.synthetic.csv

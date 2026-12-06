@@ -33,6 +33,7 @@ import {
     type TransactionRunner,
 } from "./apply-core.ts";
 import { configuredStoreLinks, getLegacyFreeYearEmailContent, type PurchaseSummary } from "./migration-email.ts";
+import { EXPORT_CSV } from "./fixtures/export-csv.ts";
 
 const PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.wtt.healthAge";
 const MICROSOFT_STORE_URL = "https://apps.microsoft.com/detail/9P8MFP2CBVL5";
@@ -409,7 +410,7 @@ describe("legacy Shopify customer grouping and skips", () => {
     });
 
     it("eligible CREATE counts are calculated from the CSV, not hardcoded", () => {
-        const csvPath = resolve(process.cwd(), "orders_export_1.csv");
+        const csvPath = EXPORT_CSV;
         const plan = buildMigrationPlan(readOrdersCsv(csvPath));
         const runDate = new Date("2026-08-16T00:00:00.000Z");
         const decided = applyCreateLimit(
@@ -1325,7 +1326,7 @@ describe("refunds, cancellations, missing emails and manual review", () => {
         const plan = planFrom(
             order({
                 name: "#1425",
-                email: "munthaliw101@gmail.com",
+                email: "customer046@example.com",
                 id: "1425",
                 status: "partially_refunded",
                 refunded: "292.50",
@@ -1632,9 +1633,9 @@ describe("email safety", () => {
     });
 });
 
-describe("real export (orders_export_1.csv) with venue kits included", () => {
+describe("order export with venue kits included", () => {
     const load = () => {
-        const plan = buildMigrationPlan(readOrdersCsv(resolve(process.cwd(), "orders_export_1.csv")));
+        const plan = buildMigrationPlan(readOrdersCsv(EXPORT_CSV));
         const decisions = applyCreateLimit(
             plan.customers.map((customer) =>
                 decideCustomer({ customer, runDate: new Date("2026-11-04T00:00:00.000Z"), user: undefined, workspaces: [], dbChecked: false })

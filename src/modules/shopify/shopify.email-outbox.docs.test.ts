@@ -7,6 +7,7 @@ import "./shopify.test-env";
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 
@@ -20,9 +21,11 @@ import { recordShopifyWebhookEvent } from "./shopify.service";
 import { PRODUCT, TEST_SHOP_DOMAIN, createCapturingLogger, createFakeSmtp, createTestDatabase, outboxRow, shopifyOrderPayload, smtpError, type TestDatabase } from "./shopify.pglite.test-env";
 
 const ROOT = path.resolve(__dirname, "../../..");
-const README = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
-const MIGRATION = fs.readFileSync(path.join(ROOT, "migrations", "0010_shopify_purchase_email_outbox.sql"), "utf8");
-const COMPOSE = fs.readFileSync(path.join(ROOT, "docker-compose.yml"), "utf8");
+/** A checkout on Windows can give these files CRLF line endings; what they say is the same. */
+const readText = (...parts: string[]): string => fs.readFileSync(path.join(ROOT, ...parts), "utf8").replace(/\r\n/g, "\n");
+const README = readText("README.md");
+const MIGRATION = readText("migrations", "0010_shopify_purchase_email_outbox.sql");
+const COMPOSE = readText("docker-compose.yml");
 const MIGRATIONS_DIR = path.join(ROOT, "migrations");
 const MIGRATION_TIMESTAMP = (
     JSON.parse(fs.readFileSync(path.join(MIGRATIONS_DIR, "meta", "_journal.json"), "utf8")) as { entries: Array<{ tag: string; when: number }> }
@@ -76,21 +79,39 @@ describe("rolling back migration 0010: the documented procedure works, step for 
         }
     });
 
-    describe("on a database migrated by drizzle's own migrator", () => {
+    /** The project's migrations up to and including 0010, so that 0010 is the NEWEST one drizzle has recorded. */
+    function migrationsUpTo0010(): string {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "healthage-docs-migrations-"));
+        fs.cpSync(MIGRATIONS_DIR, dir, { recursive: true });
+        const journalPath = path.join(dir, "meta", "_journal.json");
+        const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as { entries: Array<{ when: number }> };
+        journal.entries = journal.entries.filter((entry) => entry.when <= MIGRATION_TIMESTAMP);
+        fs.writeFileSync(journalPath, JSON.stringify(journal, null, 2));
+        return dir;
+    }
+
+    const columnsOf = async (client: PGlite) =>
+        (await client.query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'shopify_orders' AND column_name LIKE 'purchase_email_%'`)).rows.length;
+    const recordedIn = async (client: PGlite) =>
+        (await client.query(`SELECT 1 FROM drizzle.__drizzle_migrations WHERE created_at = ${MIGRATION_TIMESTAMP}`)).rows.length;
+
+    describe("on a database migrated by drizzle's own migrator, while 0010 is the newest recorded migration", () => {
         let client: PGlite;
         let db: ReturnType<typeof drizzle>;
-        const columns = async () =>
-            (await client.query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'shopify_orders' AND column_name LIKE 'purchase_email_%'`)).rows.length;
-        const recorded = async () => (await client.query(`SELECT 1 FROM drizzle.__drizzle_migrations WHERE created_at = ${MIGRATION_TIMESTAMP}`)).rows.length;
-        const migrateUp = () => migrate(db, { migrationsFolder: MIGRATIONS_DIR });
+        let folder: string;
+        const columns = () => columnsOf(client);
+        const recorded = () => recordedIn(client);
+        const migrateUp = () => migrate(db, { migrationsFolder: folder });
 
         before(async () => {
+            folder = migrationsUpTo0010();
             client = new PGlite();
             db = drizzle(client);
             await migrateUp();
         });
         after(async () => {
             await client.close();
+            fs.rmSync(folder, { recursive: true, force: true });
         });
 
         it("the full migration adds 7 columns and is recorded", async () => {
@@ -131,6 +152,50 @@ describe("rolling back migration 0010: the documented procedure works, step for 
             await client.exec(readmeRollbackSql());
             assert.equal((await client.query(verify[0]!)).rows.length, 0);
             assert.equal((await client.query(verify[1]!)).rows.length, 0);
+        });
+    });
+
+    describe("once later migrations are recorded (0011 onwards): the project's current state", () => {
+        let client: PGlite;
+        let db: ReturnType<typeof drizzle>;
+        const migrateUp = () => migrate(db, { migrationsFolder: MIGRATIONS_DIR });
+
+        before(async () => {
+            client = new PGlite();
+            db = drizzle(client);
+            await migrateUp();
+        });
+        after(async () => {
+            await client.close();
+        });
+
+        it("the newest recorded migration is a later one, so deleting 0010's own row cannot bring its columns back", async () => {
+            const [row] = (await client.query<{ newest: string | number }>(`SELECT max(created_at) AS newest FROM drizzle.__drizzle_migrations`)).rows;
+            assert.ok(Number(row!.newest) > MIGRATION_TIMESTAMP);
+
+            await client.exec(readmeRollbackSql());
+            assert.equal(await columnsOf(client), 0);
+            assert.equal(await recordedIn(client), 0, "the DELETE ran");
+            await migrateUp();
+            assert.equal(await columnsOf(client), 0, "and a deploy still does not re-apply 0010");
+        });
+
+        it("the README's way forward works: running the migration file by hand brings the columns back, and a deploy leaves them alone", async () => {
+            await client.exec(MIGRATION);
+            assert.equal(await columnsOf(client), 7);
+            await migrateUp();
+            assert.equal(await columnsOf(client), 7);
+        });
+
+        it("the README says all of this", () => {
+            for (const phrase of [
+                "Once a later migration is recorded (0011 onwards), the `DELETE` is no longer what brings the columns back",
+                "yourself, as one transaction",
+                "run the migration file by hand instead",
+                "Otherwise run the migration file by hand first",
+            ]) {
+                assert.ok(README.includes(phrase), `README says: ${phrase}`);
+            }
         });
     });
 });

@@ -78,6 +78,7 @@ import {
     type LedgerTransaction,
     type MigratedWorkspaceRow,
 } from "./send-emails-core.ts";
+import { EXPORT_CSV } from "./fixtures/export-csv.ts";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -1227,13 +1228,13 @@ describe("stage 2 mail transport (no real SMTP)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Stage 1 -> stage 2, end to end on the real export
+// Stage 1 -> stage 2, end to end on an order export
 // ---------------------------------------------------------------------------
 
-describe("stage 1 (--apply --no-email) followed by stage 2, on orders_export_1.csv", () => {
+describe("stage 1 (--apply --no-email) followed by stage 2, on an order export", () => {
     /** Runs the real stage 1 apply logic into an in-memory database. */
     async function runStageOne() {
-        const plan = buildMigrationPlan(readOrdersCsv(resolve(process.cwd(), "orders_export_1.csv")));
+        const plan = buildMigrationPlan(readOrdersCsv(EXPORT_CSV));
         const runDate = new Date("2026-11-04T09:00:00.000Z");
 
         let seq = 1;
@@ -1383,9 +1384,9 @@ describe("stage 1 (--apply --no-email) followed by stage 2, on orders_export_1.c
     it("order #1425, refunded and missing-email customers never had a workspace, so stage 2 can never email them", async () => {
         const { rows, nameByEmail, purchaseByEmail } = await runStageOne();
         const owners = new Set(rows.map((workspace) => workspace.owner_email));
-        assert.equal(owners.has("munthaliw101@gmail.com"), false);
-        assert.equal(owners.has("zdingez@gmail.com"), false);
-        assert.equal(owners.has("chaus@awhn.org"), false);
+        assert.equal(owners.has("customer046@example.com"), false);
+        assert.equal(owners.has("customer070@example.com"), false);
+        assert.equal(owners.has("customer008@example.com"), false);
         // A stray legacy workspace for a held customer would still be skipped: the CSV plan knows them,
         // but a customer unknown to the CSV is never emailed.
         const stray = row("stray", "unknown@nowhere.example");

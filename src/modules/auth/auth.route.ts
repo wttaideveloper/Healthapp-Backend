@@ -149,7 +149,14 @@ export const authRoutes: FastifyPluginAsyncZod = async (app) => {
                     status: "active",
                     isEmailVerified: true,
                 })
+                // Two requests can both pass the check above while the password is being hashed.
+                // The unique email decides which one creates the account.
+                .onConflictDoNothing({ target: users.email })
                 .returning();
+
+            if (!newUser) {
+                throw new ConflictError("Email already exists");
+            }
 
             const accessToken = await reply.jwtSign({
                 sub: newUser.id,

@@ -1,0 +1,6 @@
+[
+    { "path": "orders_export_1.csv", "rule": "forbidden-type", "reason": "Real customer export. Removal and history purge await owner approval." },
+    { "path": "orders_export_1.csv", "rule": "bulk-email-addresses", "reason": "Real customer export. Removal and history purge await owner approval." },
+    { "path": "docker-compose.yml", "rule": "compose-literal-password", "reason": "Database password rotation awaits an approved plan." },
+    { "path": "docker-compose.yml", "rule": "database-url-password", "reason": "Database password rotation awaits an approved plan." }
+]
