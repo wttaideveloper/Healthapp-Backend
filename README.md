@@ -640,6 +640,58 @@ Otherwise run the migration file by hand first, as described in step 3.
   `SHOPIFY_EMAIL_WORKER_ENABLED=false`.
 - Several servers on one database are safe (leases), but keep their clocks in sync (NTP): leases are timed by each server's own clock.
 
+## Stripe Subscription Confirmation Emails
+
+A paid Stripe invoice sends **one** "Your HealthAge Pro Access Is Ready!" email to the account's registered address.
+
+| `invoice.paid` with `billing_reason` | `email_type` |
+| --- | --- |
+| `subscription_create` (first purchase) | `purchase_confirmation` |
+| `subscription_cycle` (renewal) | `renewal_confirmation` |
+
+Nothing else is emailed: not failed payments, checkout events, plan-change or manual invoices, or invoices that charged nothing.
+
+The webhook writes a row to `stripe_email_outbox` (migration `0015`) in the same transaction that records the payment, inside a
+savepoint, so an email problem can never fail the payment or the Pro entitlement. (Stripe, invoice, email type) is unique, so a
+redelivered or repeated event never sends twice. A worker (`src/plugins/stripe-email-outbox.plugin.ts`) scans every 30 s, claims
+rows with a 5-minute lease (`FOR UPDATE SKIP LOCKED`) and retries temporary failures with backoff, 8 attempts in all. A refused
+SMTP login or sender is retried too, because the settings are at fault rather than the email. A dropped or silent connection after
+the message was handed over is never repeated. An email for a subscription refunded, disputed or cancelled before sending is skipped.
+
+Settings: the `SMTP_*` variables and `EMAIL_FROM`; `HEALTHAGE_SUPPORT_EMAIL` and `HEALTHAGE_*_URL` (unset means the published
+defaults); `STRIPE_EMAIL_WORKER_ENABLED=false` switches sending off on a server (emails are still queued).
+
+Alerts are log lines with a stable `alert` field:
+
+| `alert` value | Means |
+| --- | --- |
+| `stripe_email_not_queued` | a paid invoice got no outbox row (no usable account email, or the insert failed); it will not be sent automatically |
+| `stripe_email_smtp_configuration` | the mail server refused the login or sender: check the SMTP settings and `EMAIL_FROM` |
+| `stripe_email_abandoned` | an email will not be sent automatically (`last_error` says why) |
+| `stripe_email_unrecorded` | the result of a send could not be saved |
+| `stripe_email_attention` | repeats hourly while any email is abandoned, overdue or stuck |
+
+**Monitor:**
+
+```sql
+SELECT stripe_invoice_id, email_type, status, attempts, next_attempt_at, last_error
+FROM stripe_email_outbox
+WHERE status <> 'sent'
+ORDER BY updated_at DESC;
+```
+
+**Requeue** after fixing the cause. For `Delivery outcome unknown`, check the SMTP provider's log first.
+
+```sql
+UPDATE stripe_email_outbox
+SET status = 'pending', attempts = 0, next_attempt_at = now(), locked_until = NULL, last_error = NULL
+WHERE stripe_invoice_id = '<stripe invoice id>' AND status = 'abandoned';
+```
+
+**Deploying:** the container start applies migration `0015` before the server serves traffic. Payments processed before the
+deploy are never emailed. The Stripe webhook endpoint must be subscribed to `invoice.paid`. Rolling back the code alone is safe;
+the rollback SQL for the table is in the migration's header.
+
 ## Common Troubleshooting
 
 Postgres password error when running `pnpm db:migrate`:

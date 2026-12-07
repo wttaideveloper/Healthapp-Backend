@@ -13,6 +13,7 @@ import { dbLivePlugin } from "@plugins/db-live.plugin";
 import { dbPlugin } from "@plugins/db.plugin";
 import { authPlugin } from "@plugins/auth.plugin";
 import { shopifyEmailOutboxPlugin } from "@plugins/shopify-email-outbox.plugin";
+import { stripeEmailOutboxPlugin } from "@plugins/stripe-email-outbox.plugin";
 import { revenueCatPlugin } from "@plugins/revenuecat.plugin";
 import { healthRoutes } from "./modules/health/health.route";
 import { authRoutes } from "./modules/auth/auth.route";
@@ -143,6 +144,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     await app.register(dbPlugin);            // app.db + app.pgPool
     await app.register(dbLivePlugin);        // app.isDbLive
     await app.register(shopifyEmailOutboxPlugin); // purchase email retries + crash recovery (after db, so it closes before it)
+    await app.register(stripeEmailOutboxPlugin);  // Stripe subscription confirmation emails
     await app.register(authPlugin);
     await app.register(revenueCatPlugin);    // app.revenueCat (server-side purchase verification)
     await app.register(errorHandlerPlugin);   // custom error handler

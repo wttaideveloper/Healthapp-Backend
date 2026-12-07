@@ -176,6 +176,8 @@ const envSchema = z.object({
     SHOPIFY_SHOP_DOMAIN: z.string().min(1).optional(),
     /** Set to "false" to switch the Shopify purchase email retry/recovery worker off on this server. On by default. */
     SHOPIFY_EMAIL_WORKER_ENABLED: z.enum(['true', 'false']).optional(),
+    /** Set to "false" to switch the Stripe confirmation email worker off on this server (emails are still queued). On by default. */
+    STRIPE_EMAIL_WORKER_ENABLED: z.enum(['true', 'false']).optional(),
 
 });
 

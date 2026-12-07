@@ -20,6 +20,7 @@ import {
 } from "@modules/pricing/pricing.config";
 import { findStripePriceProblems } from "@modules/pricing/pricing.stripe";
 import { ensureStripeCustomer } from "@modules/stripe/stripe.customers";
+import { queueStripeConfirmationEmailSafely } from "@modules/stripe/stripe.email-outbox";
 import { eventBelongsToMode, stripeSettingsFor, type StripeSettings } from "@modules/stripe/stripe.mode";
 
 const stripeCheckoutBodySchema = z.object({
@@ -367,6 +368,17 @@ async function applyStripePlan(
         };
 
         const values = subscriptionValues(plan.subscription);
+        // A paid invoice owes its customer a confirmation. It is queued with this transaction, after the state is written,
+        // and cannot fail it (see stripe.email-outbox.ts). Only `invoice.paid` carries an invoice.
+        const queueEmail = async (userId: string) => {
+            if (!plan.invoice) return;
+            await queueStripeConfirmationEmailSafely(tx, app.log, {
+                userId,
+                invoice: plan.invoice,
+                subscription: plan.subscription,
+                currentPeriodEnd: values.currentPeriodEnd,
+            });
+        };
         if (!values.stripeCustomerId) {
             await record(null);
             return finish("ignored", "subscription_without_customer");
@@ -400,6 +412,8 @@ async function applyStripePlan(
         }
         if (existing?.lastVerifiedAt && plan.verifiedAt.getTime() < existing.lastVerifiedAt.getTime()) {
             await record(account.userId);
+            // The stored state is newer, but this payment is still real and is still confirmed.
+            await queueEmail(account.userId);
             return finish("stale", "older_than_stored_state", account.userId);
         }
 
@@ -453,6 +467,7 @@ async function applyStripePlan(
             });
 
         await record(account.userId);
+        await queueEmail(account.userId);
         return finish("processed", plan.revoke ? plan.revoke.reason : null, account.userId);
     });
 }

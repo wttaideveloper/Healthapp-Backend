@@ -10,6 +10,7 @@ export * from "./revenuecat-subscriptions";
 export * from "./store-entitlements";
 export * from "./stripe-customers";
 export * from "./stripe-subscriptions";
+export * from "./stripe-email-outbox";
 export * from "./billing-events";
 export * from "./billing-transactions";
 export * from "./rc-backfill-runs";
