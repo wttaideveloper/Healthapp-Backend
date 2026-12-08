@@ -2,8 +2,14 @@ import "../shopify/shopify.test-env";
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
 
+import { PGlite } from "@electric-sql/pglite";
+import { drizzle } from "drizzle-orm/pglite";
+import { migrate } from "drizzle-orm/pglite/migrator";
 import Fastify, { type FastifyInstance } from "fastify";
 import { serializerCompiler, validatorCompiler } from "fastify-type-provider-zod";
 
@@ -38,6 +44,7 @@ const fields = (overrides: Partial<AnnouncementFields> = {}): AnnouncementFields
     platforms: ["android"],
     releaseNotes: "Bug fixes.",
     updateType: "optional",
+    notificationMode: "update_only",
     updateUrls: { android: "https://play.google.com/store/apps/details?id=com.wtt.healthAge" },
     ...overrides,
 });
@@ -89,6 +96,18 @@ describe("announcement validation", () => {
         assert.ok(validateAnnouncement(fields({ platforms: [] })).platforms);
         assert.ok(validateAnnouncement(fields({ releaseNotes: "x".repeat(1001) })).releaseNotes);
         assert.equal(validateAnnouncement(fields({ releaseNotes: "x".repeat(1000) })).releaseNotes, undefined);
+    });
+
+    it("needs release notes to publish an announcement to everyone, because they are all an up-to-date person is shown", () => {
+        const silent = fields({ notificationMode: "announce_to_all", releaseNotes: null });
+        assert.deepEqual(validateAnnouncement(silent), {}, "a draft may still lack them");
+        assert.match(validateAnnouncement(silent, { forPublish: true }).releaseNotes!, /release notes/);
+        assert.deepEqual(validateAnnouncement(fields({ notificationMode: "announce_to_all" }), { forPublish: true }), {});
+        assert.deepEqual(validateAnnouncement(fields({ releaseNotes: null }), { forPublish: true }), {}, "update_only still needs none");
+        assert.match(
+            validateAnnouncement(fields({ notificationMode: "announce_to_all", releaseNotes: "x".repeat(1001) }), { forPublish: true }).releaseNotes!,
+            /too long/
+        );
     });
 
     it("accepts only plain https links", () => {
@@ -821,6 +840,139 @@ describe("the public update check", () => {
     });
 });
 
+describe("notification mode", () => {
+    it("is update_only unless an administrator chooses otherwise, so an older Admin Site changes nothing", async () => {
+        const boss = await createUser();
+        const draft = await createDraft(boss);
+        assert.equal(draft.notificationMode, "update_only");
+        await admin("POST", `/${draft.id}/publish`, boss);
+        const served = (await check("android")).json();
+        assert.equal(served.announcementId, draft.id);
+        assert.equal("notificationMode" in served, false, "an update_only answer is exactly what it was before");
+    });
+
+    it("tells every platform it targets that the announcement is for everyone, up to date or not", async () => {
+        const boss = await createUser();
+        const published = await createPublished(boss, {
+            notificationMode: "announce_to_all",
+            platforms: [...APP_VERSION_PLATFORMS],
+            updateUrls: {
+                android: "https://play.google.com/store/apps/details?id=com.wtt.healthAge",
+                ios: "https://apps.apple.com/in/app/health-age/id6744716742",
+                "windows-store": "https://apps.microsoft.com/detail/9P8MFP2CBVL5",
+                "windows-direct": "https://downloads.example.com/healthage.exe",
+                macos: "https://downloads.example.com/healthage.dmg",
+            },
+        });
+        assert.equal(published.notificationMode, "announce_to_all");
+
+        for (const platform of APP_VERSION_PLATFORMS) {
+            const onLatest = (await check(platform, "?version=1.0.2")).json();
+            assert.equal(onLatest.notificationMode, "announce_to_all", platform);
+            assert.equal(onLatest.announcementId, published.id, platform);
+            assert.equal(onLatest.releaseNotes, "Performance improvements and bug fixes.", platform);
+            assert.deepEqual([onLatest.updateAvailable, onLatest.forceUpdate], [false, false], platform);
+
+            const older = (await check(platform, "?version=1.0.1")).json();
+            assert.equal(older.notificationMode, "announce_to_all", platform);
+            assert.deepEqual([older.updateAvailable, older.forceUpdate], [true, false], platform);
+        }
+    });
+
+    it("keeps a mandatory update's minimum and who is forced exactly as they were", async () => {
+        const boss = await createUser();
+        await createPublished(boss, { latestVersion: "1.0.10", updateType: "mandatory", minimumSupportedVersion: "1.0.5", notificationMode: "announce_to_all" });
+        const at = async (version: string) => {
+            const body = (await check("android", `?version=${version}`)).json();
+            assert.equal(body.minimumSupportedVersion, "1.0.5");
+            assert.equal(body.updateType, "mandatory");
+            return [body.updateAvailable, body.forceUpdate];
+        };
+        assert.deepEqual(await at("1.0.4"), [true, true]);
+        assert.deepEqual(await at("1.0.5"), [true, false]);
+        assert.deepEqual(await at("1.0.10"), [false, false]);
+    });
+
+    it("is gone from the public answer once the announcement is withdrawn", async () => {
+        const boss = await createUser();
+        const published = await createPublished(boss, { notificationMode: "announce_to_all" });
+        await admin("POST", `/${published.id}/withdraw`, boss);
+        const body = (await check("android")).json();
+        assert.equal(body.notificationMode, undefined);
+        assert.equal(body.announcementId, undefined);
+    });
+
+    it("can be changed on a draft, is kept by an edit that does not mention it, and the change is on record", async () => {
+        const boss = await createUser();
+        const draft = await createDraft(boss, { notificationMode: "announce_to_all" });
+        const untouched = (await admin("PATCH", `/${draft.id}`, boss, { title: "Renamed" })).json();
+        assert.equal(untouched.notificationMode, "announce_to_all");
+        const changed = (await admin("PATCH", `/${draft.id}`, boss, { notificationMode: "update_only" })).json();
+        assert.equal(changed.notificationMode, "update_only");
+
+        const history = (await admin("GET", `/${draft.id}/history`, boss)).json().items;
+        assert.equal(history[0].metadata.notificationMode, "announce_to_all", "recorded when the draft was created");
+        assert.deepEqual(history[2].metadata.changes, { notificationMode: { from: "announce_to_all", to: "update_only" } });
+    });
+
+    it("accepts only the two modes, and publishes an announcement to everyone only with release notes", async () => {
+        const boss = await createUser();
+        for (const bad of ["everyone", "", null]) {
+            assert.equal((await admin("POST", "/", boss, draftBody({ notificationMode: bad }))).statusCode, 400, JSON.stringify(bad));
+        }
+        const draft = await createDraft(boss, { notificationMode: "announce_to_all", releaseNotes: null });
+        const refused = await admin("POST", `/${draft.id}/publish`, boss);
+        assert.equal(refused.statusCode, 400);
+        assert.match(refused.json().error.details.fields.releaseNotes, /release notes/);
+        assert.equal((await check("android")).json().announcementId, undefined, "nothing went live");
+    });
+});
+
+describe("migration 0016: the notification mode column", () => {
+    const migrationsDir = path.resolve(__dirname, "../../../migrations");
+    const TAG = "0016_app_update_notification_mode";
+
+    it("is journalled after the migration before it, with a later timestamp (drizzle skips an older one)", () => {
+        const { entries } = JSON.parse(fs.readFileSync(path.join(migrationsDir, "meta", "_journal.json"), "utf8")) as {
+            entries: Array<{ idx: number; when: number; tag: string }>;
+        };
+        const index = entries.findIndex((entry) => entry.tag === TAG);
+        assert.ok(index > 0, "listed in the journal");
+        assert.equal(entries[index]!.idx, entries[index - 1]!.idx + 1);
+        assert.ok(entries[index]!.when > entries[index - 1]!.when);
+    });
+
+    it("turns announcements that already exist, published ones included, into update_only", async () => {
+        // The "before" database: every migration up to, but not including, this one.
+        const before = fs.mkdtempSync(path.join(os.tmpdir(), "healthage-migrations-0016-"));
+        const client = new PGlite();
+        try {
+            fs.cpSync(migrationsDir, before, { recursive: true });
+            const journalPath = path.join(before, "meta", "_journal.json");
+            const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as { entries: Array<{ idx: number; tag: string }> };
+            const cutoff = journal.entries.find((entry) => entry.tag === TAG)!.idx;
+            journal.entries = journal.entries.filter((entry) => entry.idx < cutoff);
+            fs.writeFileSync(journalPath, JSON.stringify(journal, null, 2));
+
+            const db = drizzle(client);
+            await migrate(db, { migrationsFolder: before });
+            await client.exec(
+                `INSERT INTO app_update_announcements (title, latest_version, platforms, status, published_at)
+                 VALUES ('Live before the upgrade', '1.0.2', ARRAY['android'], 'published', now())`
+            );
+
+            await migrate(db, { migrationsFolder: migrationsDir });
+            const { rows } = await client.query<{ title: string; status: string; notification_mode: string }>(
+                `SELECT title, status, notification_mode FROM app_update_announcements`
+            );
+            assert.deepEqual(rows, [{ title: "Live before the upgrade", status: "published", notification_mode: "update_only" }]);
+        } finally {
+            await client.close();
+            fs.rmSync(before, { recursive: true, force: true });
+        }
+    });
+});
+
 describe("the database", () => {
     it("refuses a platform, a status or a type the apps do not know, whatever wrote it", async () => {
         const insert = (columns: string, values: string) =>
@@ -829,6 +981,7 @@ describe("the database", () => {
         await assert.rejects(insert("platforms", `ARRAY[]::text[]`));
         await assert.rejects(insert("platforms, status", `ARRAY['android'], 'archived'`));
         await assert.rejects(insert("platforms, update_type", `ARRAY['android'], 'sometimes'`));
+        await assert.rejects(insert("platforms, notification_mode", `ARRAY['android'], 'everyone'`));
         await assert.rejects(insert("platforms, status", `ARRAY['android'], 'published'`), "published without a published_at");
         await assert.rejects(insert("platforms, status", `ARRAY['android'], 'withdrawn'`), "withdrawn without a withdrawn_at");
         await insert("platforms", `ARRAY['android', 'web']`);

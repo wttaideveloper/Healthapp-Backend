@@ -15,11 +15,13 @@ import {
 import type { AppVersionPlatform } from "./app-version.schema";
 import {
     ANNOUNCEMENT_STATUSES,
+    DEFAULT_NOTIFICATION_MODE,
     normalizePlatforms,
     normalizeUpdateUrls,
     validateAnnouncement,
     type AnnouncementFields,
     type AnnouncementStatus,
+    type NotificationMode,
     type UpdateType,
 } from "./app-update.validation";
 
@@ -44,6 +46,8 @@ export type AnnouncementInput = {
     platforms: AppVersionPlatform[];
     releaseNotes?: string | null;
     updateType: UpdateType;
+    /** Optional: a client that does not know the setting gets the original behaviour (update_only). */
+    notificationMode?: NotificationMode;
     updateUrls?: Partial<Record<string, string>> | null;
 };
 
@@ -64,6 +68,7 @@ export function fieldsOf(input: AnnouncementInput | SelectAppUpdateAnnouncement)
         platforms,
         releaseNotes: blankToNull(input.releaseNotes),
         updateType: input.updateType as UpdateType,
+        notificationMode: (input.notificationMode as NotificationMode | undefined) ?? DEFAULT_NOTIFICATION_MODE,
         updateUrls: normalizeUpdateUrls(input.updateUrls, platforms),
     };
 }
@@ -72,7 +77,16 @@ const invalid = (errors: Record<string, string>): never => {
     throw new BadRequestError("The update announcement is not valid.", { fields: errors });
 };
 
-const AUDIT_FIELDS = ["title", "latestVersion", "minimumSupportedVersion", "platforms", "releaseNotes", "updateType", "updateUrls"] as const;
+const AUDIT_FIELDS = [
+    "title",
+    "latestVersion",
+    "minimumSupportedVersion",
+    "platforms",
+    "releaseNotes",
+    "updateType",
+    "notificationMode",
+    "updateUrls",
+] as const;
 type AuditedRow = Record<(typeof AUDIT_FIELDS)[number], unknown>;
 const auditView = (fields: AnnouncementFields): AuditedRow => ({
     ...fields,
@@ -88,6 +102,7 @@ const auditSummary = (row: SelectAppUpdateAnnouncement) => ({
     minimumSupportedVersion: row.minimumSupportedVersion,
     platforms: row.platforms,
     updateType: row.updateType,
+    notificationMode: row.notificationMode,
 });
 
 async function audit(
@@ -229,6 +244,7 @@ export async function updateDraft(ctx: AnnouncementContext, id: string, patch: A
             platforms: patch.platforms ?? (current.platforms as AppVersionPlatform[]),
             releaseNotes: patch.releaseNotes !== undefined ? patch.releaseNotes : current.releaseNotes,
             updateType: patch.updateType ?? (current.updateType as UpdateType),
+            notificationMode: patch.notificationMode ?? (current.notificationMode as NotificationMode),
             updateUrls: patch.updateUrls !== undefined ? patch.updateUrls : current.updateUrls,
         });
         const errors = validateAnnouncement(merged);

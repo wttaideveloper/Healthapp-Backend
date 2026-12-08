@@ -14,7 +14,7 @@ import {
     withdrawAnnouncement,
     type AnnouncementContext,
 } from "./app-update.service";
-import { ANNOUNCEMENT_STATUSES, PLATFORMS_WITHOUT_REQUIRED_URL, UPDATE_TYPES } from "./app-update.validation";
+import { ANNOUNCEMENT_STATUSES, NOTIFICATION_MODES, PLATFORMS_WITHOUT_REQUIRED_URL, UPDATE_TYPES } from "./app-update.validation";
 import { APP_VERSION_PLATFORMS, appVersionPlatformSchema } from "./app-version.schema";
 import { readAppVersionSettings } from "./app-version.service";
 
@@ -36,6 +36,7 @@ const announcementBody = z.strictObject({
     platforms: z.array(appVersionPlatformSchema).max(APP_VERSION_PLATFORMS.length),
     releaseNotes: z.string().max(10_000).nullable().optional(),
     updateType: z.enum(UPDATE_TYPES),
+    notificationMode: z.enum(NOTIFICATION_MODES).optional(),
     updateUrls: z.record(z.string(), z.string().max(4096)).nullable().optional(),
 });
 const announcementPatchBody = announcementBody.partial();
@@ -58,6 +59,7 @@ const announcementSchema = z.object({
     platforms: z.array(appVersionPlatformSchema),
     releaseNotes: z.string().nullable(),
     updateType: z.enum(UPDATE_TYPES),
+    notificationMode: z.enum(NOTIFICATION_MODES),
     updateUrls: z.record(z.string(), z.string()),
     status: z.enum(ANNOUNCEMENT_STATUSES),
     createdBy: personSchema,
@@ -80,6 +82,7 @@ function announcementDto(row: SelectAppUpdateAnnouncement): z.infer<typeof annou
         platforms: row.platforms as z.infer<typeof announcementSchema>["platforms"],
         releaseNotes: row.releaseNotes,
         updateType: row.updateType as z.infer<typeof announcementSchema>["updateType"],
+        notificationMode: row.notificationMode as z.infer<typeof announcementSchema>["notificationMode"],
         updateUrls: row.updateUrls ?? {},
         status: row.status as z.infer<typeof announcementSchema>["status"],
         createdBy: { id: row.createdByUserId, email: row.createdByEmail },

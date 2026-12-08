@@ -27,6 +27,8 @@ export const appUpdateAnnouncements = pgTable(
         releaseNotes: text("release_notes"),
         /** optional | mandatory */
         updateType: text("update_type").default("optional").notNull(),
+        /** update_only | announce_to_all: who the apps show the popup to. */
+        notificationMode: text("notification_mode").default("update_only").notNull(),
         /** { "<platform>": "https://..." } */
         updateUrls: jsonb("update_urls").$type<Record<string, string>>().default({}).notNull(),
         /** draft | published | withdrawn */

@@ -52,6 +52,11 @@ export const appVersionResponseSchema = z.object({
     title: z.string().optional(),
     updateType: z.enum(["optional", "mandatory"]).optional(),
     announcementId: z.string().uuid().optional(),
+    /**
+     * Present only for an announcement that is for EVERYONE, including people who already have `latestVersion`.
+     * Absent means "update_only", so every other answer is exactly what it was before this field existed.
+     */
+    notificationMode: z.literal("announce_to_all").optional(),
     /** Present only when the request carried `version`: the server's comparison of that installed version. */
     updateAvailable: z.boolean().optional(),
     forceUpdate: z.boolean().optional(),

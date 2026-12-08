@@ -18,6 +18,8 @@ import type { AppVersionPlatform, AppVersionResponse } from "./app-version.schem
  * - `releasedAt` is when it was published.
  * - `title`, `updateType` and `announcementId` are only present on an announcement. They are how an app tells an administrator's
  *   announcement from the environment's configuration.
+ * - `notificationMode` is only present when the announcement is for everyone. It does not change the versions or the minimum:
+ *   who must update is decided the same way in both modes.
  */
 export function policyFromAnnouncement(
     row: SelectAppUpdateAnnouncement,
@@ -35,6 +37,7 @@ export function policyFromAnnouncement(
         title: row.title,
         updateType,
         announcementId: row.id,
+        ...(row.notificationMode === "announce_to_all" ? { notificationMode: "announce_to_all" as const } : {}),
     };
 }
 

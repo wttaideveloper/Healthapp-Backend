@@ -106,6 +106,13 @@
       "when": 1796688000000,
       "tag": "0015_stripe_email_outbox",
       "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1796774400000,
+      "tag": "0016_app_update_notification_mode",
+      "breakpoints": true
     }
   ]
 }

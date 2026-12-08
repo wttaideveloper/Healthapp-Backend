@@ -12,6 +12,17 @@ import { APP_VERSION_PLATFORMS, type AppVersionPlatform } from "./app-version.sc
 export const UPDATE_TYPES = ["optional", "mandatory"] as const;
 export type UpdateType = (typeof UPDATE_TYPES)[number];
 
+/**
+ * Who the apps show an announcement to:
+ *  - update_only      only people whose installed version is below the latest version (the original behaviour, and the default);
+ *  - announce_to_all  everyone on the targeted platforms. People below the latest version are offered the update; people who
+ *                     already have it are shown the release notes.
+ * Neither changes who is REQUIRED to update: that is the update type and the minimum supported version.
+ */
+export const NOTIFICATION_MODES = ["update_only", "announce_to_all"] as const;
+export type NotificationMode = (typeof NOTIFICATION_MODES)[number];
+export const DEFAULT_NOTIFICATION_MODE: NotificationMode = "update_only";
+
 export const ANNOUNCEMENT_STATUSES = ["draft", "published", "withdrawn"] as const;
 export type AnnouncementStatus = (typeof ANNOUNCEMENT_STATUSES)[number];
 
@@ -33,6 +44,7 @@ export type AnnouncementFields = {
     platforms: AppVersionPlatform[];
     releaseNotes: string | null;
     updateType: UpdateType;
+    notificationMode: NotificationMode;
     updateUrls: Partial<Record<AppVersionPlatform, string>>;
 };
 
@@ -107,7 +119,7 @@ export function storeUrlProblem(platform: AppVersionPlatform, value: string): st
  * Problems with the announcement's fields; an empty object means valid.
  *
  * `forPublish` adds what a PUBLISHED announcement needs and a draft may still lack: a link for every platform that needs one,
- * and a minimum supported version for a mandatory update.
+ * a minimum supported version for a mandatory update, and release notes for an announcement to everyone.
  */
 export function validateAnnouncement(fields: AnnouncementFields, options: { forPublish?: boolean } = {}): FieldErrors {
     const errors: FieldErrors = {};
@@ -125,6 +137,9 @@ export function validateAnnouncement(fields: AnnouncementFields, options: { forP
 
     if (fields.releaseNotes !== null && fields.releaseNotes.length > MAX_RELEASE_NOTES_LENGTH) {
         errors.releaseNotes = `The release notes are too long (at most ${MAX_RELEASE_NOTES_LENGTH} characters).`;
+    } else if (publish && fields.notificationMode === "announce_to_all" && fields.releaseNotes === null) {
+        // The release notes are the whole message for someone who already has the latest version.
+        errors.releaseNotes = "Enter the release notes: they are what people who already have this version are shown.";
     }
 
     if (fields.updateType === "optional") {

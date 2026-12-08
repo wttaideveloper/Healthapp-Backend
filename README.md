@@ -356,11 +356,28 @@ An administrator can publish an update announcement in the Admin Site (**App Upd
 - `?version=1.0.2` (optional) makes the server compare that installed version too and add `updateAvailable` and `forceUpdate`. Versions are `MAJOR.MINOR.PATCH` and compared as numbers; there is no pre-release or build part, and a `build` parameter is accepted and ignored.
 - The link is the one set for the asking platform. It must be `https`; the web app needs none (it reloads).
 - At most one announcement can be published per platform. Publishing a draft that overlaps a published one is refused (`409 APP_UPDATE_PLATFORM_CONFLICT`, naming the one in the way): withdraw it first. If the database ever held two (a manual change), the most recently published wins.
-- Published and withdrawn announcements cannot be edited. To announce again, duplicate one as a new draft.
+- Published and withdrawn announcements cannot be edited. To announce again, duplicate one as a new draft. The copy has a new id, so people who dismissed the old popup see it.
 - If the database cannot be read, the configuration is served: an update check never fails because of announcements.
 - Everything an administrator does (create, edit, publish, withdraw) is written to the audit log (`app_update.*`).
 
 Withdrawing takes effect on the next check of each app (within about a minute for the server's cache, then at the app's next check: when it opens, and while a required update is held every few minutes).
+
+#### Notification mode: who sees the popup
+
+Each announcement has a `notificationMode`, chosen in the Admin Site:
+
+| Mode | Installed version below the latest | Installed version at or above the latest |
+| --- | --- | --- |
+| `update_only` (default) | "A new version is available" with **Update Now** and **Later**. Later lasts until the app is restarted. | Nothing (a mandatory update shows its one-time thank-you). |
+| `announce_to_all` | "A new version is available" with **Download Update** and **Later**. Later is remembered. | "What's new" with the release notes and **Got it**. No download button. Got it is remembered. |
+
+- The public check adds `"notificationMode": "announce_to_all"` only for that mode. An absent field means `update_only`, so every other answer is unchanged.
+- The mode never changes who must update: a mandatory update still holds anyone below `minimumSupportedVersion` at "Update required", and nothing a person dismissed earlier lifts it.
+- Publishing an `announce_to_all` announcement needs release notes.
+- A dismissal is remembered on the device, by announcement id and by account (or the device itself when signed out). It is not stored on the server: another device, a reinstall or cleared app data shows the popup again.
+- **Apps built before this option existed ignore the field.** They offer the update to older versions as before and show nothing to people already on the latest one. Web picks it up when the web app is redeployed; iOS, Android, Windows and macOS need a new build in people's hands.
+
+**Deploying notification modes (migration `0016_app_update_notification_mode`)**: take a verified backup; deploy this backend first (the migration adds one column with a default, and existing announcements become `update_only`), then the Admin Site (an older backend rejects the new field), then the app builds. Rollback SQL is in the migration file.
 
 **Deploying this feature (migration `0014_app_update_announcements`)** — nothing is run for you:
 
