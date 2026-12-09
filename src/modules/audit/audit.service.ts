@@ -46,6 +46,8 @@ export const AUDIT_ACTIONS = {
     WORKSPACE_PROVISIONED_SHOPIFY: "workspace.provisioned_shopify",
     WORKSPACE_LICENSES_UPDATED_SHOPIFY: "workspace.licenses_updated_shopify",
     WORKSPACE_CANCELLED_SHOPIFY: "workspace.cancelled_shopify",
+    /** A paid Shopify order with Health Age products that could not be provisioned (no purchaser email) and needs a person. */
+    SHOPIFY_ORDER_NEEDS_REVIEW: "shopify_order.needs_review",
 
     MEMBER_INVITED: "member.invited",
     MEMBER_JOINED: "member.joined",

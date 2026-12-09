@@ -202,7 +202,7 @@ describe("sending", () => {
         assert.equal(summary.sent, 1);
         assert.equal(smtp.sent.length, 1);
         assert.equal(smtp.sent[0]?.to, "buyer2001@example.com");
-        assert.equal(smtp.sent[0]?.subject, "Your HealthAge Large Venue Kit Purchase Is Confirmed!");
+        assert.equal(smtp.sent[0]?.subject, "Welcome to HealthAge — Your Access & Getting Started Guide");
         const row = await outboxRow(database, 2001);
         assert.equal(row.purchase_email_status, "sent");
         assert.equal(row.purchase_email_attempts, 1);
@@ -329,9 +329,50 @@ describe("retry exhaustion: a maximum number of attempts, then 'abandoned'", () 
         assert.match(row.purchase_email_last_error ?? "", /Permanent failure \(send\)\. EENVELOPE 550 RCPT TO/);
     });
 
-    it("bad credentials and an ambiguous mid-send drop are not retried either (a retry could mail twice)", async () => {
+    it("bad credentials are retried (nothing was sent), so a fixed SMTP password lets the waiting email through without a person requeueing it", async () => {
+        await purchase(4004);
+        const smtp = createFakeSmtp({
+            failures: [smtpError("Invalid login", { code: "EAUTH", responseCode: 535 }), smtpError("Invalid login", { code: "EAUTH", responseCode: 535 })],
+        });
+        const clock = createTestClock();
+
+        assert.equal((await run(smtp, { now: clock.now })).retryScheduled, 1);
+        let row = await outboxRow(database, 4004);
+        assert.equal(row.purchase_email_status, "pending", "still owed, not abandoned");
+        assert.match(row.purchase_email_last_error ?? "", /EAUTH 535/);
+
+        clock.advance(2 * MINUTE);
+        assert.equal((await run(smtp, { now: clock.now })).retryScheduled, 1);
+
+        // The operator fixes the password; the next attempt goes through.
+        clock.advance(5 * MINUTE);
+        assert.equal((await run(smtp, { now: clock.now })).sent, 1);
+        row = await outboxRow(database, 4004);
+        assert.equal(row.purchase_email_status, "sent");
+        assert.equal(row.purchase_email_attempts, 3);
+        assert.equal(smtp.sent.length, 1, "exactly one copy");
+    });
+
+    it("bad credentials that are never fixed are abandoned after the last attempt and raise the alert", async () => {
+        await purchase(4009);
+        const smtp = createFakeSmtp({ alwaysFail: smtpError("Invalid login", { code: "EAUTH", responseCode: 535 }) });
+        const clock = createTestClock();
+        const logger = createCapturingLogger();
+
+        for (let pass = 0; pass < 12; pass += 1) {
+            await run(smtp, { now: clock.now }, {}, logger);
+            clock.advance(2 * 60 * MINUTE);
+        }
+
+        assert.equal(smtp.attempts, PURCHASE_EMAIL_MAX_ATTEMPTS);
+        const row = await outboxRow(database, 4009);
+        assert.equal(row.purchase_email_status, "abandoned");
+        assert.match(row.purchase_email_last_error ?? "", /Gave up after 8 attempts\. EAUTH 535/);
+        assert.ok(logger.calls.some((call) => call.level === "error" && (call.obj as { alert?: string } | undefined)?.alert === "shopify_purchase_email_abandoned"));
+    });
+
+    it("an ambiguous mid-send drop is never retried (a retry could mail twice)", async () => {
         for (const [orderId, error] of [
-            [4004, smtpError("Invalid login", { code: "EAUTH", responseCode: 535 })],
             [4005, smtpError("socket hang up", { code: "ESOCKET" })],
             [4006, smtpError("read ECONNRESET", { code: "ECONNRESET" })],
         ] as const) {

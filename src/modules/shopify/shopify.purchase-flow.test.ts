@@ -19,7 +19,7 @@ import { errorHandlerPlugin } from "@plugins/error-handler.plugin";
 import { runPurchaseEmailOutbox, waitForQueuedShopifyPurchaseEmails } from "./shopify.email-outbox";
 import type { ShopifyPurchaseEmail } from "./shopify.purchase-email";
 import { shopifyOrderPaidWebhookRoutes, shopifyRoutes } from "./shopify.route";
-import { recordShopifyWebhookEvent } from "./shopify.service";
+import { SHOPIFY_ORDER_REVIEW_ALERT, recordShopifyWebhookEvent } from "./shopify.service";
 import { smtpErrors } from "./shopify.fake-smtp.test-env";
 import {
     PRODUCT,
@@ -106,6 +106,8 @@ const only = (messages: SentMessage[]): SentMessage => {
     return messages[0]!;
 };
 
+/** A first purchase is the welcome email: one subject for every product. A repeat purchase keeps the product subject below. */
+const WELCOME_SUBJECT = "Welcome to HealthAge — Your Access & Getting Started Guide";
 const LARGE_SUBJECT = "Your HealthAge Large Venue Kit Purchase Is Confirmed!";
 const SMALL_SUBJECT = "Your HealthAge Small Venue Kit Purchase Is Confirmed!";
 const DISCOVER_SUBJECT = "Thank You for Purchasing Discover Your Health Age!";
@@ -140,7 +142,7 @@ describe("new customer: first purchase creates the workspace, then sends the pro
 
         const message = only(smtp.sent);
         assert.equal(message.to, "buyer@example.com");
-        assert.equal(message.subject, LARGE_SUBJECT);
+        assert.equal(message.subject, WELCOME_SUBJECT);
         assert.match(message.text, /Hello Pat Morgan,/);
         assert.match(message.text, /Order number: #1042/);
         assert.match(message.text, /4 LICENSES ADDED TO YOUR WORKSPACE/);
@@ -155,7 +157,7 @@ describe("new customer: first purchase creates the workspace, then sends the pro
 
         assert.equal((await workspaces())[0]?.seat_limit, 1);
         const message = only(smtp.sent);
-        assert.equal(message.subject, SMALL_SUBJECT);
+        assert.equal(message.subject, WELCOME_SUBJECT);
         assert.match(message.text, /1 LICENSE ADDED TO YOUR WORKSPACE/);
         assert.match(message.text, /Create your account or sign in/);
         assert.doesNotMatch(message.text, /Large Venue Kit/);
@@ -169,7 +171,7 @@ describe("new customer: first purchase creates the workspace, then sends the pro
         assert.equal(workspace?.seat_limit, 1, "the existing backend logic really allocates a license for this product");
 
         const message = only(smtp.sent);
-        assert.equal(message.subject, DISCOVER_SUBJECT);
+        assert.equal(message.subject, WELCOME_SUBJECT);
         assert.match(message.text, /Licenses: 1 license \(1 per app\)/);
         assert.match(message.text, /Registered email: buyer@example\.com/);
         assert.doesNotMatch(message.text, /Venue Kit|Open Admin Portal|ADDED TO YOUR WORKSPACE/);
@@ -259,7 +261,7 @@ describe("existing customer: more licenses go to the same workspace, with their 
         await deliver(smtp, { webhookId: "wh-1", payload: order({ orderId: 2301, customerId: 80, items: [{ productId: PRODUCT.small, quantity: 1 }] }) });
         await deliver(smtp, { webhookId: "wh-2", payload: order({ orderId: 2302, customerId: 80, items: [{ productId: PRODUCT.discover, quantity: 1 }] }) });
 
-        assert.deepEqual(smtp.sent.map((m) => m.subject), [SMALL_SUBJECT, DISCOVER_SUBJECT]);
+        assert.deepEqual(smtp.sent.map((m) => m.subject), [WELCOME_SUBJECT, DISCOVER_SUBJECT]);
         assert.equal((await workspaces()).length, 1);
         assert.equal((await workspaces())[0]?.seat_limit, 2);
     });
@@ -303,7 +305,7 @@ describe("quantities, mixed carts and unsupported products", () => {
 
         assert.equal((await workspaces())[0]?.seat_limit, 7);
         const message = only(smtp.sent);
-        assert.equal(message.subject, MIXED_SUBJECT);
+        assert.equal(message.subject, WELCOME_SUBJECT);
         assert.match(message.text, /Large Venue Kit × 1 — 4 licenses/);
         assert.match(message.text, /Small Venue Kit × 2 — 2 licenses/);
         assert.match(message.text, /Discover Your Health Age × 1 — 1 license/);
@@ -345,7 +347,7 @@ describe("quantities, mixed carts and unsupported products", () => {
 
         assert.equal((await workspaces())[0]?.seat_limit, 1);
         const message = only(smtp.sent);
-        assert.equal(message.subject, SMALL_SUBJECT);
+        assert.equal(message.subject, WELCOME_SUBJECT);
         assert.doesNotMatch(message.text, /T-Shirt/);
         assert.match(message.text, /Other items in your order/);
     });
@@ -404,6 +406,142 @@ describe("9. duplicate deliveries never cause duplicate emails or licenses", () 
 
         assert.equal(smtp.sent.length, 1);
         assert.equal(await count("workspaces"), 1);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Unpaid, cancelled and refunded orders
+// ---------------------------------------------------------------------------
+
+describe("unpaid, cancelled and refunded orders never get a 'payment received' welcome", () => {
+    // These tests are about the EMAIL. What a late paid delivery for a cancelled/refunded order does to the workspace is the
+    // existing licensing behaviour and is deliberately not pinned here (see the README, "Known gap").
+    for (const financialStatus of ["pending", "authorized", "expired"]) {
+        it(`an orders/paid delivery whose payload says "${financialStatus}" sends no email and queues nothing`, async () => {
+            const smtp = createFakeSmtp();
+            const { email, outbox } = await deliver(smtp, { webhookId: `wh-${financialStatus}`, payload: order({ orderId: 3501, financialStatus, items: [{ productId: PRODUCT.large, quantity: 1 }] }) });
+
+            assert.equal(email, null);
+            assert.equal(outbox, null);
+            assert.equal(smtp.attempts, 0);
+            const row = await outboxRow(database, 3501);
+            assert.equal(row.purchase_email_status, "none");
+            assert.equal(row.purchase_email_payload, null);
+        });
+    }
+
+    for (const financialStatus of ["refunded", "voided"]) {
+        it(`an orders/paid delivery for a "${financialStatus}" order sends no email`, async () => {
+            const smtp = createFakeSmtp();
+            const { email } = await deliver(smtp, { webhookId: `wh-${financialStatus}`, payload: order({ orderId: 3502, financialStatus, items: [{ productId: PRODUCT.small, quantity: 1 }] }) });
+            assert.equal(email, null);
+            assert.equal(smtp.attempts, 0);
+            assert.equal((await outboxRow(database, 3502)).purchase_email_status, "none");
+        });
+    }
+
+    it("an order that is only created unpaid gets nothing until it is paid, and then exactly one welcome", async () => {
+        const smtp = createFakeSmtp();
+        const unpaid = order({ orderId: 3503, financialStatus: "pending", items: [{ productId: PRODUCT.large, quantity: 1 }] });
+        await deliver(smtp, { webhookId: "wh-create", topic: "orders/create", payload: unpaid });
+        await deliver(smtp, { webhookId: "wh-update", topic: "orders/updated", payload: unpaid });
+        assert.equal(smtp.attempts, 0);
+        assert.equal(await count("workspaces"), 0, "no workspace for an order nobody has paid for");
+
+        await deliver(smtp, { webhookId: "wh-paid", topic: "orders/paid", payload: order({ orderId: 3503, items: [{ productId: PRODUCT.large, quantity: 1 }] }) });
+        assert.equal(only(smtp.sent).subject, WELCOME_SUBJECT);
+        assert.equal(await count("workspaces"), 1);
+    });
+
+    it("partly paid or partly refunded orders are not mistaken for unpaid ones", async () => {
+        for (const [index, financialStatus] of ["partially_paid", "partially_refunded"].entries()) {
+            const smtp = createFakeSmtp();
+            await deliver(smtp, { webhookId: `wh-part-${index}`, payload: order({ orderId: 3510 + index, financialStatus, customerId: 900 + index, items: [{ productId: PRODUCT.small, quantity: 1 }] }) });
+            assert.equal(smtp.sent.length, 1, financialStatus);
+        }
+    });
+
+    it("a cancellation that arrives after the confirmation was queued stops it from going out", async () => {
+        const smtp = createFakeSmtp();
+        const first = await recordShopifyWebhookEvent(database.app, {
+            webhookId: "wh-paid",
+            topic: "orders/paid",
+            payloadJson: order({ orderId: 3504, items: [{ productId: PRODUCT.large, quantity: 1 }] }),
+            shopDomain: TEST_SHOP_DOMAIN,
+            log,
+        });
+        assert.ok(first.purchaseEmail, "queued with the licenses");
+
+        await recordShopifyWebhookEvent(database.app, {
+            webhookId: "wh-cancel",
+            topic: "orders/cancelled",
+            payloadJson: { id: 3504, financial_status: "voided", cancelled_at: "2026-11-02T11:00:00.000Z" },
+            shopDomain: TEST_SHOP_DOMAIN,
+            log,
+        });
+        const summary = await runPurchaseEmailOutbox(database.db, log, { createTransport: smtp.createTransport }, { shopifyOrderId: "3504" });
+
+        assert.equal(summary.skipped, 1);
+        assert.equal(smtp.attempts, 0, "nothing was sent for a cancelled order");
+        const row = await outboxRow(database, 3504);
+        assert.equal(row.purchase_email_status, "abandoned");
+        assert.match(row.purchase_email_last_error ?? "", /^Skipped: the order was cancelled or refunded/);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Concurrent deliveries
+// ---------------------------------------------------------------------------
+
+describe("concurrent deliveries never create two workspaces or send two welcomes", () => {
+    // PGlite runs one connection, so these prove the logic (the unique webhook id, the order's unique id, the per-customer
+    // advisory lock and the outbox claim) rather than parallel Postgres sessions. See the README for what is NOT covered.
+    it("the same webhook id arriving three times at once is processed once", async () => {
+        const smtp = createFakeSmtp();
+        const payload = order({ orderId: 4101, items: [{ productId: PRODUCT.large, quantity: 1 }] });
+        const results = await Promise.all([1, 2, 3].map(() => deliver(smtp, { webhookId: "wh-burst", payload })));
+
+        assert.equal(results.filter((result) => !result.duplicate).length, 1);
+        assert.equal(await count("workspaces"), 1);
+        assert.equal((await workspaces())[0]?.seat_limit, 4);
+        assert.equal(smtp.sent.length, 1);
+        assert.equal(await count("billing_events"), 1);
+    });
+
+    it("the same order under different webhook ids at once still gives one workspace, one licence allocation and one welcome", async () => {
+        const smtp = createFakeSmtp();
+        const payload = order({ orderId: 4102, items: [{ productId: PRODUCT.large, quantity: 1 }] });
+        const results = await Promise.all([deliver(smtp, { webhookId: "wh-a", payload }), deliver(smtp, { webhookId: "wh-b", payload }), deliver(smtp, { webhookId: "wh-c", payload })]);
+
+        assert.equal(results.filter((result) => result.email !== null).length, 1, "only one delivery allocated anything");
+        assert.equal(await count("workspaces"), 1);
+        assert.equal(await count("shopify_orders"), 1);
+        assert.equal((await workspaces())[0]?.seat_limit, 4, "licenses are not counted twice");
+        assert.equal(smtp.sent.length, 1);
+    });
+
+    it("two different first-time orders of the same customer at once share one workspace: one welcome and one repeat confirmation", async () => {
+        const smtp = createFakeSmtp();
+        await Promise.all([
+            deliver(smtp, { webhookId: "wh-1", payload: order({ orderId: 4103, customerId: 4000, items: [{ productId: PRODUCT.large, quantity: 1 }] }) }),
+            deliver(smtp, { webhookId: "wh-2", payload: order({ orderId: 4104, customerId: 4000, items: [{ productId: PRODUCT.small, quantity: 1 }] }) }),
+        ]);
+
+        assert.equal(await count("workspaces"), 1, "the per-customer lock stops a duplicate workspace");
+        assert.equal((await workspaces())[0]?.seat_limit, 5);
+        assert.equal((await members()).length, 1);
+        assert.equal(smtp.sent.length, 2, "one email per purchase");
+        assert.equal(smtp.sent.filter((message) => message.subject === WELCOME_SUBJECT).length, 1, "exactly one WELCOME: the other purchase is a repeat confirmation");
+    });
+
+    it("two workers sending the same committed email at once deliver it once", async () => {
+        const smtp = createFakeSmtp();
+        const { email } = await deliver(smtp, { webhookId: "wh-1", payload: order({ orderId: 4105, items: [{ productId: PRODUCT.large, quantity: 1 }] }) });
+        assert.ok(email);
+        // The immediate send already delivered it. More passes, in any number, find nothing left to do.
+        await Promise.all([1, 2, 3].map(() => runPurchaseEmailOutbox(database.db, log, { createTransport: smtp.createTransport })));
+        assert.equal(smtp.sent.length, 1);
+        assert.equal((await outboxRow(database, 4105)).purchase_email_status, "sent");
     });
 });
 
@@ -486,15 +624,112 @@ describe("12. an SMTP failure never undoes the order", () => {
 });
 
 describe("13-14. the customer's email address", () => {
-    it("13. an order with no email at all fails loudly: nothing is saved and nothing is sent", async () => {
-        const smtp = createFakeSmtp();
-        const payload = order({ orderId: 7001, email: null, items: [{ productId: PRODUCT.large, quantity: 1 }] });
+    /** A delivery with its own capturing logger, so a test can look at exactly what that delivery logged. */
+    async function deliverLogged(webhookId: string, payload: Record<string, unknown>, topic = "orders/paid") {
+        const logger = createCapturingLogger();
+        const result = await recordShopifyWebhookEvent(database.app, { webhookId, topic, payloadJson: payload, shopDomain: TEST_SHOP_DOMAIN, log: logger });
+        return { result, logger, alerts: logger.calls.filter((call) => (call.obj as { alert?: string } | undefined)?.alert === SHOPIFY_ORDER_REVIEW_ALERT) };
+    }
 
-        await assert.rejects(deliver(smtp, { webhookId: "wh-1", payload }), /missing purchaser email/);
-        assert.equal(smtp.attempts, 0);
+    const reviewAudit = () =>
+        database.rows<{ action: string; result: string; target_type: string; target_id: string; target_label: string; metadata: Record<string, unknown> }>(
+            `SELECT action, result, target_type, target_id, target_label, metadata FROM audit_logs WHERE action = 'shopify_order.needs_review'`
+        );
+
+    it("13. a paid order with Health Age products but no email creates nothing, sends nothing, and is recorded for review", async () => {
+        const smtp = createFakeSmtp();
+        const payload = order({ orderId: 7001, orderNumber: 1701, email: null, items: [{ productId: PRODUCT.large, quantity: 1 }] });
+
+        const { result, logger, alerts } = await deliverLogged("wh-1", payload);
+
+        // Acknowledged, not failed: retrying the same payload can never give it an email.
+        assert.equal(result.duplicate, false);
+        assert.equal(result.purchaseEmail, null);
+        assert.equal(smtp.attempts, 0, "no email is attempted, to an empty address or any other");
+        assert.equal(await count("workspaces"), 0, "no workspace without an owner");
+        assert.equal(await count("workspace_members"), 0);
+        assert.equal(await count("shopify_orders"), 0, "no email-less order row either");
+        assert.equal(await count("billing_events"), 1, "the webhook, with its full payload, is kept for the person who reconciles it");
+
+        // Recorded where a person will see it: one error alert, one audit entry. Neither holds personal data.
+        assert.equal(alerts.length, 1);
+        assert.equal(alerts[0]?.level, "error");
+        assert.deepEqual(alerts[0]?.obj, { alert: SHOPIFY_ORDER_REVIEW_ALERT, reason: "missing_purchaser_email", shopifyOrderId: "7001", orderNumber: "1701", licensedLineItems: 1 });
+        const audit = await reviewAudit();
+        assert.equal(audit.length, 1);
+        assert.equal(audit[0]?.result, "failure");
+        assert.equal(audit[0]?.target_id, "7001");
+        assert.equal(audit[0]?.target_label, "Shopify order 1701");
+        assert.deepEqual(audit[0]?.metadata, { reason: "missing_purchaser_email", topic: "orders/paid", orderNumber: "1701", licensedLineItems: 1 });
+        assert.doesNotMatch(logger.dump() + JSON.stringify(audit), /Pat|Morgan|@/, "no name or address in the log or the audit entry");
+    });
+
+    it("13b. a re-delivery of that order is a harmless duplicate: no second alert, no second audit entry", async () => {
+        const payload = order({ orderId: 7005, email: null, items: [{ productId: PRODUCT.small, quantity: 1 }] });
+        assert.equal((await deliverLogged("wh-same", payload)).alerts.length, 1);
+
+        const again = await deliverLogged("wh-same", payload);
+        assert.equal(again.result.duplicate, true);
+        assert.equal(again.alerts.length, 0);
+        assert.equal((await reviewAudit()).length, 1);
+        assert.equal(await count("billing_events"), 1);
+    });
+
+    it("13c. a blank or whitespace-only email counts as missing, however the payload spells it", async () => {
+        const blank = order({ orderId: 7006, email: "   ", items: [{ productId: PRODUCT.large, quantity: 1 }] });
+        const { result, alerts } = await deliverLogged("wh-blank", blank);
+        assert.equal(result.purchaseEmail, null);
+        assert.equal(alerts.length, 1);
         assert.equal(await count("workspaces"), 0);
-        assert.equal(await count("shopify_orders"), 0);
-        assert.equal(await count("billing_events"), 0, "so Shopify's retry is processed, not skipped as a duplicate");
+    });
+
+    it("13d. an order with no email and no Health Age products owes nobody anything: acknowledged quietly, no alert", async () => {
+        // This used to fail the webhook, which Shopify then re-sent for hours (for example a point-of-sale sale of something else).
+        const payload = order({ orderId: 7007, email: null, items: [{ productId: PRODUCT.unrelated, quantity: 3 }] });
+        const { result, logger, alerts } = await deliverLogged("wh-other", payload);
+
+        assert.equal(result.duplicate, false);
+        assert.equal(result.purchaseEmail, null);
+        assert.equal(alerts.length, 0);
+        assert.equal((await reviewAudit()).length, 0);
+        assert.ok(logger.calls.some((call) => call.level === "info" && /without a purchaser email/.test(call.msg)));
+        assert.equal(await count("workspaces"), 0);
+    });
+
+    it("13e. only the PAID delivery of an email-less order raises the alert: create/update webhooks are just noted", async () => {
+        const payload = order({ orderId: 7008, email: null, items: [{ productId: PRODUCT.large, quantity: 1 }] });
+        for (const [index, topic] of ["orders/create", "orders/updated", "orders/fulfilled"].entries()) {
+            const { result, alerts } = await deliverLogged(`wh-${index}`, payload, topic);
+            assert.equal(result.purchaseEmail, null, topic);
+            assert.equal(alerts.length, 0, topic);
+        }
+        assert.equal((await reviewAudit()).length, 0);
+        assert.equal((await deliverLogged("wh-paid", payload)).alerts.length, 1);
+    });
+
+    it("13f. a database failure is still a failure: it rolls back and Shopify's retry is processed (only the missing email is acknowledged)", async () => {
+        await database.rows(`ALTER TABLE workspaces ADD CONSTRAINT test_block_name2 CHECK (name <> 'Boom Fail')`);
+        const smtp = createFakeSmtp();
+        const payload = order({ orderId: 7009, firstName: "Boom", lastName: "Fail", items: [{ productId: PRODUCT.large, quantity: 1 }] });
+        try {
+            await assert.rejects(deliver(smtp, { webhookId: "wh-db", payload }), failedBecauseOf("test_block_name2"));
+            assert.equal(await count("billing_events"), 0, "not marked processed");
+        } finally {
+            await database.rows(`ALTER TABLE workspaces DROP CONSTRAINT test_block_name2`);
+        }
+        assert.equal((await deliver(smtp, { webhookId: "wh-db", payload })).duplicate, false);
+        assert.equal(smtp.sent.length, 1);
+    });
+
+    it("13g. fixing the missing email later: a fresh paid delivery of the same order is provisioned and emailed normally", async () => {
+        const smtp = createFakeSmtp();
+        await deliverLogged("wh-first", order({ orderId: 7010, email: null, items: [{ productId: PRODUCT.large, quantity: 1 }] }));
+        assert.equal(await count("workspaces"), 0);
+
+        const fixed = await deliver(smtp, { webhookId: "wh-second", payload: order({ orderId: 7010, email: "late.email@example.com", items: [{ productId: PRODUCT.large, quantity: 1 }] }) });
+        assert.equal(fixed.duplicate, false);
+        assert.equal(only(smtp.sent).to, "late.email@example.com");
+        assert.equal(await count("workspaces"), 1);
     });
 
     it("14. the email goes to the purchaser's address, trimmed and lower-cased", async () => {
@@ -567,7 +802,7 @@ describe("the webhook route: signature, commit, then email in the background", (
             assert.equal((await workspaces())[0]?.seat_limit, 4);
             const message = only(smtp.sent);
             assert.equal(message.to, "buyer@example.com");
-            assert.equal(message.subject, LARGE_SUBJECT);
+            assert.equal(message.subject, WELCOME_SUBJECT);
             assert.match(message.text, /Order number: #1500/);
         } finally {
             await app.close();
@@ -646,7 +881,7 @@ describe("the webhook route: signature, commit, then email in the background", (
             });
             assert.equal(response.statusCode, 200);
             await waitForQueuedShopifyPurchaseEmails();
-            assert.equal(only(smtp.sent).subject, DISCOVER_SUBJECT);
+            assert.equal(only(smtp.sent).subject, WELCOME_SUBJECT);
         } finally {
             await app.close();
         }

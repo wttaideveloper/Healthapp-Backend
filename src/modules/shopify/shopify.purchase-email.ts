@@ -44,7 +44,7 @@ import {
     type Step,
     type StoreLink,
 } from "../../core/email/email-document";
-import { HEALTHAGE_STORE_URLS, HEALTHAGE_SUPPORT_EMAIL, WORKSPACE_ADMIN_URL } from "../workspace/workspace.links";
+import { HEALTHAGE_STORE_URLS, HEALTHAGE_SUPPORT_EMAIL, HEALTHAGE_WEBSITE_URL, WORKSPACE_ADMIN_URL } from "../workspace/workspace.links";
 import type { ShopifyLicensedProduct } from "./shopify.constants";
 import { getShopifyLicensedProduct, type ShopifyOrderLineItem } from "./shopify.license";
 
@@ -104,7 +104,11 @@ export type ShopifyPurchaseEmail = ShopifyPurchaseEmailContent & {
 };
 
 export type ShopifyPurchaseEmailInput = ShopifyPurchaseEmailContent & {
-    readonly storeUrls?: Partial<Record<"android" | "ios" | "windows" | "macos", string | null | undefined>>;
+    /**
+     * Per-environment platform links. `web` has no published default: the web app button appears only when it is set
+     * (HEALTHAGE_WEB_URL), and is left out otherwise rather than guessing an address.
+     */
+    readonly storeUrls?: Partial<Record<"android" | "ios" | "windows" | "macos" | "web", string | null | undefined>>;
     readonly supportEmail?: string;
 };
 
@@ -112,6 +116,17 @@ export type ShopifyPurchaseEmailInput = ShopifyPurchaseEmailContent & {
 // Subjects and template selection
 // ---------------------------------------------------------------------------
 
+/**
+ * A FIRST purchase (the workspace was just created) is a welcome: it carries the access details, the downloads and the
+ * getting-started guide, whatever was bought. One subject for all products, so the customer recognises it.
+ */
+export const SHOPIFY_WELCOME_EMAIL_SUBJECT = "Welcome to HealthAge — Your Access & Getting Started Guide";
+const WELCOME_TITLE = "Welcome to HealthAge";
+
+/**
+ * A REPEAT purchase (licenses added to the customer's existing workspace) is a purchase confirmation, not a second
+ * welcome: it keeps the subject of the product that was bought.
+ */
 export const SHOPIFY_PURCHASE_EMAIL_SUBJECTS: Readonly<Record<ShopifyPurchaseTemplate, string>> = {
     large_venue_kit: "Your HealthAge Large Venue Kit Purchase Is Confirmed!",
     small_venue_kit: "Your HealthAge Small Venue Kit Purchase Is Confirmed!",
@@ -122,7 +137,7 @@ export const SHOPIFY_PURCHASE_EMAIL_SUBJECTS: Readonly<Record<ShopifyPurchaseTem
 const TEMPLATE_TITLES: Readonly<Record<ShopifyPurchaseTemplate, string>> = {
     large_venue_kit: "Large Venue Kit Purchase Confirmed",
     small_venue_kit: "Small Venue Kit Purchase Confirmed",
-    discover_your_health_age: "Welcome to Discover Your Health Age",
+    discover_your_health_age: "Discover Your Health Age Purchase Confirmed",
     multiple_products: "Your HealthAge Purchase Is Confirmed",
 };
 
@@ -140,8 +155,12 @@ export function selectShopifyPurchaseTemplate(lines: readonly Pick<ShopifyPurcha
     return "multiple_products";
 }
 
-export function shopifyPurchaseEmailSubject(lines: readonly Pick<ShopifyPurchaseLine, "productId">[]): string {
-    return SHOPIFY_PURCHASE_EMAIL_SUBJECTS[selectShopifyPurchaseTemplate(lines)];
+/** The subject of the email for these products in this situation: the welcome for a new workspace, else the product's own. */
+export function shopifyPurchaseEmailSubject(
+    lines: readonly Pick<ShopifyPurchaseLine, "productId">[],
+    scenario: ShopifyPurchaseScenario
+): string {
+    return scenario === "new_workspace" ? SHOPIFY_WELCOME_EMAIL_SUBJECT : SHOPIFY_PURCHASE_EMAIL_SUBJECTS[selectShopifyPurchaseTemplate(lines)];
 }
 
 /**
@@ -239,6 +258,8 @@ function storeLinksFor(input: ShopifyPurchaseEmailInput): StoreLink[] {
         ios: urls.ios?.trim() || HEALTHAGE_STORE_URLS.ios,
         windows: urls.windows?.trim() || HEALTHAGE_STORE_URLS.windows,
         macos: urls.macos?.trim() || HEALTHAGE_STORE_URLS.macos,
+        // No default on purpose: there is no confirmed public address for the web app in the code or the docs.
+        web: urls.web?.trim() || null,
     });
 }
 
@@ -359,6 +380,7 @@ function signInStep(ctx: Context): Step {
             ["New to HealthAge? Select ", bold("Sign up"), ", enter your full name, ", bold(account), " as the email and a password of at least 8 characters, then select ", bold("Create account"), "."],
             ["The full-name field accepts letters, numbers and spaces, and must start with a letter."],
             ["Already have a HealthAge account with this address? Just sign in; please do not create a second one."],
+            forgotPasswordItem(),
         ],
     };
 }
@@ -389,9 +411,13 @@ function inviteStep(ctx: Context): Step {
 }
 
 function downloadStep(ctx: Context, title = "Download the HealthAge app"): Step {
+    // Only mention the web app when its button is really there (it needs HEALTHAGE_WEB_URL).
+    const web = ctx.links.some((link) => link.label === "Web");
     return {
         title,
-        body: [["Install the app on your device and sign in with ", bold(ctx.account), ": your own license activates automatically."]],
+        body: [
+            [web ? "Install the app on your device, or open the web app, and sign in with " : "Install the app on your device and sign in with ", bold(ctx.account), ": your own license activates automatically."],
+        ],
         downloads: ctx.links,
     };
 }
@@ -409,6 +435,7 @@ function directSteps(ctx: Context): Step[] {
                 : [
                       ["New to HealthAge? Select ", bold("Create Account"), " and register with ", bold(account), "."],
                       ["Already have an account with this address? Select ", bold("Sign In"), " instead; please do not create a second one."],
+                      forgotPasswordItem(),
                   ],
         },
         {
@@ -437,6 +464,7 @@ function accessBlocks(ctx: Context): Block[] {
 function buildDocument(input: ShopifyPurchaseEmailInput): EmailDocument {
     assertValid(input);
     if (!isSafeHttpUrl(WORKSPACE_ADMIN_URL)) throw new Error("Refusing to build the purchase email: the Admin Portal URL is not a plain http(s) URL.");
+    if (!isSafeHttpUrl(HEALTHAGE_WEBSITE_URL)) throw new Error("Refusing to build the purchase email: the website URL is not a plain http(s) URL.");
 
     const template = selectShopifyPurchaseTemplate(input.lines);
     const orderLabel = orderLabelOf(input.orderNumber);
@@ -487,12 +515,19 @@ function buildDocument(input: ShopifyPurchaseEmailInput): EmailDocument {
         : `${count(ctx.added, "license")} added to your workspace. It now has ${count(ctx.total, "license")} in total.`;
 
     return {
-        subject: SHOPIFY_PURCHASE_EMAIL_SUBJECTS[template],
+        subject: shopifyPurchaseEmailSubject(input.lines, input.scenario),
         preheader,
-        title: TEMPLATE_TITLES[template],
+        title: ctx.isNew ? WELCOME_TITLE : TEMPLATE_TITLES[template],
         greeting: `Hello ${oneLine(input.customerName) || "there"},`,
         blocks,
-        help: ["Questions about your order or your licenses? Contact us at ", ctx.support, orderLabel ? ` and mention order ${orderLabel}.` : "."],
+        help: [
+            "Questions about your order or your licenses? Contact us at ",
+            ctx.support,
+            orderLabel ? ` and mention order ${orderLabel}.` : ".",
+            " You can also visit our website at ",
+            { link: HEALTHAGE_WEBSITE_URL },
+            ".",
+        ],
         closing: ["Thank you for choosing HealthAge."],
         signOff: ["Warm regards,", "The HealthAge Team"],
         recipientNote: `This message was sent to ${input.recipientEmail} because of your HealthAge purchase${orderLabel ? ` (order ${orderLabel})` : ""}.`,

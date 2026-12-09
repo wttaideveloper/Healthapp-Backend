@@ -24,7 +24,13 @@ export type Rich = readonly Segment[];
 
 export const bold = (value: string): Segment => ({ b: value });
 
-export type StoreLink = { readonly label: string; readonly url: string };
+export type StoreLink = {
+    /** The platform, e.g. "Android". Also what the plain-text version and "Available on:" print. */
+    readonly label: string;
+    readonly url: string;
+    /** The button's text. Default: "Download for <label>". */
+    readonly buttonLabel?: string;
+};
 
 export type DetailRow = { readonly label: string; readonly lines: readonly string[] };
 
@@ -117,27 +123,35 @@ export function formatEmailDate(value: string): string {
 export const count = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
 /** The platforms, in the order customers see them. */
-export const STORE_PLATFORM_ORDER = ["Android", "iOS", "Windows", "macOS"] as const;
+export const STORE_PLATFORM_ORDER = ["Android", "iOS", "Windows", "macOS", "Web"] as const;
 
-/** Builds the platform links in the standard order, skipping unset ones and refusing unsafe ones. */
+/** The web app is opened, not downloaded: its button says so. Every other platform is "Download for <platform>". */
+const WEB_BUTTON_LABEL = "Open the HealthAge web app";
+
+/**
+ * Builds the platform links in the standard order, skipping unset ones and refusing unsafe ones. `web` is optional and has
+ * no default anywhere: the web app link appears only where the caller passes one, so the other emails are unchanged.
+ */
 export function buildStoreLinks(urls: {
     readonly android?: string | null;
     readonly ios?: string | null;
     readonly windows?: string | null;
     readonly macos?: string | null;
+    readonly web?: string | null;
 }): StoreLink[] {
     const byLabel: Record<(typeof STORE_PLATFORM_ORDER)[number], string | null | undefined> = {
         Android: urls.android,
         iOS: urls.ios,
         Windows: urls.windows,
         macOS: urls.macos,
+        Web: urls.web,
     };
     const links: StoreLink[] = [];
     for (const label of STORE_PLATFORM_ORDER) {
         const url = byLabel[label]?.trim();
         if (!url) continue;
         if (!isSafeHttpUrl(url)) throw new Error(`Refusing to build the email: the ${label} link is not a plain http(s) URL.`);
-        links.push({ label, url });
+        links.push(label === "Web" ? { label, url, buttonLabel: WEB_BUTTON_LABEL } : { label, url });
     }
     return links;
 }
@@ -329,7 +343,7 @@ function buttonHtml(label: string, url: string, tone: "gold" | "navy"): string {
 export const DETAILS_LAYOUT = { labelMaxPx: 168, valueMaxPx: 330, labelPercentMso: 34 } as const;
 
 const downloadButtons = (links: readonly StoreLink[]): string =>
-    links.map((link) => `<div style="padding:0 0 10px 0;">${buttonHtml(`Download for ${link.label}`, link.url, "navy")}</div>`).join("");
+    links.map((link) => `<div style="padding:0 0 10px 0;">${buttonHtml(link.buttonLabel ?? `Download for ${link.label}`, link.url, "navy")}</div>`).join("");
 
 function stepHtml(step: Step, number: number): string {
     const body = step.body.map((paragraph) => paragraphHtml(richHtml(paragraph), "margin-bottom:8px;")).join("");

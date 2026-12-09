@@ -61,6 +61,25 @@ export type ShopifyWebhookRecordResult = {
     purchaseEmail: ShopifyPurchaseEmail | null;
 };
 
+/**
+ * The stable `alert` field of the log line raised for a paid order that could not be provisioned or emailed because it
+ * carries no usable purchaser email. Match on it in the log pipeline (see the README, "Shopify purchase email").
+ */
+export const SHOPIFY_ORDER_REVIEW_ALERT = "shopify_order_needs_review";
+
+/**
+ * Thrown when an order webhook has no purchaser email (`email`, `contact_email` or `customer.email`). Without one there is
+ * nobody to make the workspace owner and nobody to write to, so the order cannot be provisioned. It is its own class so the
+ * webhook can tell this permanent data problem (retrying the same payload can never fix it) from a database failure
+ * (which must roll back and be retried by Shopify).
+ */
+export class ShopifyOrderMissingPurchaserEmailError extends Error {
+    constructor() {
+        super("Shopify order webhook missing purchaser email");
+        this.name = "ShopifyOrderMissingPurchaserEmailError";
+    }
+}
+
 export const SHOPIFY_ORDER_PAID_TOPIC = "orders/paid";
 export const SHOPIFY_ORDER_CANCELLED_TOPIC = "orders/cancelled";
 export const SHOPIFY_REFUND_CREATED_TOPIC = "refunds/create";
@@ -266,7 +285,7 @@ export function parseShopifyOrderWebhook(input: {
 
     const purchaserEmail = resolvePurchaserEmail(input.payload);
     if (!purchaserEmail) {
-        throw new Error("Shopify order webhook missing purchaser email");
+        throw new ShopifyOrderMissingPurchaserEmailError();
     }
 
     const lineItems = parseLineItems(input.payload);
@@ -798,6 +817,17 @@ export async function handleShopifyRefundCreated(
 }
 
 /**
+ * Payment states in which the customer has NOT paid (yet). `refunded` and `voided` are not listed: they already make the order
+ * "refunded" (see mapShopifyOrderStatus) and are caught by the cancelled-or-refunded check. `partially_paid` and
+ * `partially_refunded` are deliberately NOT here: money has been received, and the licensing rules already decide what they grant.
+ */
+const UNPAID_FINANCIAL_STATUSES: ReadonlySet<string> = new Set(["pending", "authorized", "expired"]);
+
+export function isShopifyFinancialStatusUnpaid(financialStatus: string | null | undefined): boolean {
+    return typeof financialStatus === "string" && UNPAID_FINANCIAL_STATUSES.has(financialStatus.trim().toLowerCase());
+}
+
+/**
  * The facts for the purchase confirmation email of an order that has just been allocated licenses. Returns null
  * (and says why in the log) when no confirmation should go out: the order is no longer a paid, live order
  * (cancelled or refunded before this delivery was processed), or none of its lines is a supported product.
@@ -822,6 +852,16 @@ function assemblePurchaseEmail(
         log.warn(
             { shopifyOrderId: savedOrder.shopifyOrderId, workspaceId: input.workspace.id, status: savedOrder.status },
             "Not sending Shopify purchase confirmation: the order is already cancelled or refunded"
+        );
+        return null;
+    }
+
+    // The email says "Payment received". Shopify only sends orders/paid for a paid order, but the payload is the order as it
+    // is NOW: if it says the money has not arrived, the email must not say it did.
+    if (isShopifyFinancialStatusUnpaid(input.order.financialStatus)) {
+        log.warn(
+            { shopifyOrderId: savedOrder.shopifyOrderId, workspaceId: input.workspace.id, financialStatus: input.order.financialStatus },
+            "Not sending Shopify purchase confirmation: the order's payment status says it is not paid"
         );
         return null;
     }
@@ -1083,6 +1123,51 @@ export async function provisionWorkspaceFromShopifyPaidOrder(
     });
 }
 
+/**
+ * An order with no purchaser email: no owner for a workspace and nobody to write to, so nothing is provisioned and no email is
+ * attempted (never to an empty or invalid address, and never recorded as sent).
+ *
+ * The delivery is acknowledged rather than failed. Shopify re-sends the same payload, which can never gain an email, and a
+ * delivery that keeps failing is what makes Shopify stop calling a webhook, taking every later order with it. So the problem is
+ * RECORDED where a person will see it instead:
+ *   - the webhook event (full payload) is kept in `billing_events`, which is also what makes a re-delivery a harmless duplicate;
+ *   - for a PAID order that contains Health Age products: an error log with the stable `alert` field
+ *     (`shopify_order_needs_review`) and an audit entry ("shopify_order.needs_review", shown in the Admin Site). Neither
+ *     contains personal data: only the Shopify order id and number.
+ * An order without Health Age products owes nobody anything, so it is only noted in the log (it used to fail the webhook).
+ *
+ * Reconciling is a person's job (README, "Shopify purchase email"): find out the customer's email address, then create their
+ * workspace from the Admin Site with the licenses the order bought. Nothing here replays the order by itself.
+ */
+async function recordOrderWithoutPurchaserEmail(
+    db: DbExecutor,
+    log: FastifyBaseLogger,
+    input: { topic: string; shopDomain: string; payload: Record<string, unknown> }
+): Promise<void> {
+    const shopifyOrderId = extractShopifyOrderIdFromPayload(input.payload);
+    const orderNumber = asString(input.payload.order_number) ?? asString(input.payload.name);
+    const licensedLineItems = parseLineItems(input.payload).filter((item) => item.licensed && item.seatCount > 0).length;
+
+    if (input.topic !== SHOPIFY_ORDER_PAID_TOPIC || licensedLineItems === 0) {
+        log.info(
+            { shopifyOrderId, topic: input.topic, licensedLineItems },
+            "Ignoring Shopify order webhook without a purchaser email: it is not a paid order with Health Age products, so nothing is owed"
+        );
+        return;
+    }
+
+    log.error(
+        { alert: SHOPIFY_ORDER_REVIEW_ALERT, reason: "missing_purchaser_email", shopifyOrderId, orderNumber, licensedLineItems },
+        "Shopify paid order needs review: it has Health Age products but no purchaser email, so no workspace was created and no email was sent"
+    );
+    await recordAuditEvent(db, log, {
+        action: AUDIT_ACTIONS.SHOPIFY_ORDER_NEEDS_REVIEW,
+        target: { type: AUDIT_TARGETS.BILLING, id: shopifyOrderId, label: orderNumber ? `Shopify order ${orderNumber}` : null },
+        result: "failure",
+        metadata: { reason: "missing_purchaser_email", topic: input.topic, orderNumber, licensedLineItems },
+    });
+}
+
 export async function processShopifyOrderWebhook(
     db: DbExecutor,
     log: FastifyBaseLogger,
@@ -1092,11 +1177,20 @@ export async function processShopifyOrderWebhook(
         payload: Record<string, unknown>;
     }
 ): Promise<ShopifyPurchaseEmail | null> {
-    const order = parseShopifyOrderWebhook({
-        topic: input.topic,
-        shopDomain: input.shopDomain,
-        payload: input.payload,
-    });
+    let order: ParsedShopifyOrderWebhook;
+    try {
+        order = parseShopifyOrderWebhook({
+            topic: input.topic,
+            shopDomain: input.shopDomain,
+            payload: input.payload,
+        });
+    } catch (error) {
+        if (error instanceof ShopifyOrderMissingPurchaserEmailError) {
+            await recordOrderWithoutPurchaserEmail(db, log, input);
+            return null;
+        }
+        throw error;
+    }
 
     const ignoredLineItems = order.lineItems.filter((item) => !item.licensed);
     for (const item of ignoredLineItems) {

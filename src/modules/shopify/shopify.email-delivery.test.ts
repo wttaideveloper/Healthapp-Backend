@@ -16,11 +16,15 @@ import {
     SmtpSendWatchdogError,
     attemptSendPurchaseEmail,
     buildPurchaseSmtpOptions,
+    classifyPurchaseEmailFailure,
     classifySmtpFailure,
     createPurchaseSmtpTransport,
+    isSmtpConfigurationError,
     isTransientSmtpError,
+    purchaseEmailMessageId,
     type SmtpFailureClass,
 } from "./shopify.email-delivery";
+import { env } from "@config/env";
 import { PURCHASE_EMAIL_LEASE_MS } from "./shopify.email-outbox";
 import type { ShopifyPurchaseEmailContent } from "./shopify.purchase-email";
 import {
@@ -46,6 +50,23 @@ const EMAIL: ShopifyPurchaseEmailContent = {
     accessExpiresAt: "2027-11-02T10:00:00.000Z",
     hasOtherItems: false,
 };
+
+/**
+ * One header of a raw message as the reader would see it: folded lines joined and RFC 2047 encoded words ("=?UTF-8?B?...?=")
+ * decoded. The welcome subject has a non-ASCII dash, so nodemailer encodes it.
+ */
+function headerOf(rawMessage: string, name: string): string {
+    // `\s*` after the colon also covers a value that nodemailer folded onto the next line.
+    const match = new RegExp(`^${name}:\\s*(.*(?:\\r?\\n[ \\t].*)*)`, "mi").exec(rawMessage);
+    const folded = (match?.[1] ?? "").replace(/\r?\n[ \t]+/g, " ");
+    return folded
+        .replace(/\?=\s+=\?/g, "?==?") // whitespace between two encoded words is not part of the text
+        .replace(/=\?UTF-8\?([BQ])\?([^?]*)\?=/gi, (_word, kind: string, data: string) =>
+            kind.toUpperCase() === "B"
+                ? Buffer.from(data, "base64").toString("utf8")
+                : Buffer.from(data.replace(/_/g, " ").replace(/=([0-9A-F]{2})/gi, (_hex, code: string) => String.fromCharCode(parseInt(code, 16))), "latin1").toString("utf8")
+        );
+}
 
 type Scenario = {
     name: string;
@@ -84,7 +105,9 @@ const SCENARIOS: Scenario[] = [
     // ---- final refusals
     { name: "permanent 550 at RCPT TO (no such mailbox)", behavior: { rcpt: "550 5.1.1 no such user" }, expected: "rejected", responseCode: 550, serverGotTheMessage: false, serverAccepted: false },
     { name: "permanent 554 AFTER the body (rejected as spam)", behavior: { afterData: "554 5.7.1 rejected as spam" }, expected: "rejected", responseCode: 554, serverGotTheMessage: true, serverAccepted: false },
-    { name: "authentication fails (535 bad credentials)", behavior: { auth: "535 5.7.8 bad credentials" }, client: { auth: { user: "u", pass: "p" } }, expected: "rejected", code: "EAUTH", responseCode: 535, serverGotTheMessage: false, serverAccepted: false },
+
+    // ---- a refused login is about OUR configuration and happens before any message data: worth another try once it is fixed
+    { name: "authentication fails (535 bad credentials)", behavior: { auth: "535 5.7.8 bad credentials" }, client: { auth: { user: "u", pass: "p" } }, expected: "retry", code: "EAUTH", responseCode: 535, serverGotTheMessage: false, serverAccepted: false },
 
     // ---- the server may hold the message: NEVER repeat
     { name: "the server takes the whole message and drops the connection", behavior: { afterData: "drop" }, expected: "unknown_delivery", code: "ECONNECTION", serverGotTheMessage: true, serverAccepted: false },
@@ -150,7 +173,7 @@ describe("real nodemailer against a local fake SMTP server", () => {
             assert.deepEqual(await attemptSendPurchaseEmail(EMAIL, { createTransport: () => loopbackTransport(server.port) }), { ok: true });
             assert.equal(server.received.length, 1);
             assert.deepEqual(server.received[0]?.to, ["buyer@example.com"]);
-            assert.match(server.received[0]!.body, /Subject: Your HealthAge Large Venue Kit Purchase Is Confirmed!/);
+            assert.equal(headerOf(server.received[0]!.body, "Subject"), "Welcome to HealthAge — Your Access & Getting Started Guide");
         } finally {
             await server.close();
         }
@@ -298,5 +321,96 @@ describe("the production transport", () => {
         const transport = createPurchaseSmtpTransport() as unknown as { transporter: { options: Record<string, unknown> } };
         assert.equal(transport.transporter.options.connectionTimeout, PURCHASE_SMTP_TIMEOUTS.connectionTimeout);
         assert.equal(transport.transporter.options.socketTimeout, PURCHASE_SMTP_TIMEOUTS.socketTimeout);
+    });
+});
+
+describe("a refused login or sender is our configuration, not a bad message: it is worth another try", () => {
+    const cases: Array<[string, unknown, boolean]> = [
+        ["bad credentials (EAUTH 535)", smtpErrors.authFailed(), true],
+        ["authentication required (530)", Object.assign(new Error("Authentication required"), { code: "EAUTH", responseCode: 530 }), true],
+        ["mechanism too weak / not accepted (534, 538)", Object.assign(new Error("x"), { responseCode: 534 }), true],
+        ["sender refused at MAIL FROM (553)", Object.assign(new Error("Sender address rejected"), { code: "EENVELOPE", responseCode: 553, command: "MAIL FROM" }), true],
+        // Everything below says something about the MESSAGE or the RECIPIENT, or may have been delivered: not a configuration problem.
+        ["recipient refused at RCPT TO (550)", smtpErrors.permanentReply(550), false],
+        ["rejected as spam after the body (554)", Object.assign(new Error("x"), { responseCode: 554, command: "DATA" }), false],
+        ["invalid recipient, no reply (EENVELOPE)", Object.assign(new Error("Invalid recipient"), { code: "EENVELOPE" }), false],
+        ["connection dropped after the data", smtpErrors.droppedAfterData(), false],
+        ["a plain Error", new Error("boom"), false],
+        ["undefined", undefined, false],
+    ];
+
+    for (const [name, error, configuration] of cases) {
+        it(`${name} -> ${configuration ? "configuration problem" : "not one"}`, () => {
+            assert.equal(isSmtpConfigurationError(error), configuration);
+        });
+    }
+
+    it("the queue retries a configuration problem, and still abandons or never repeats everything else", () => {
+        assert.equal(classifyPurchaseEmailFailure(smtpErrors.authFailed()), "retry");
+        assert.equal(classifyPurchaseEmailFailure(Object.assign(new Error("x"), { responseCode: 553, command: "MAIL FROM" })), "retry");
+        assert.equal(classifyPurchaseEmailFailure(smtpErrors.permanentReply(550)), "rejected", "a refused recipient is final");
+        assert.equal(classifyPurchaseEmailFailure(smtpErrors.droppedAfterData()), "unknown_delivery", "an ambiguous drop is never repeated");
+        assert.equal(classifyPurchaseEmailFailure(new SmtpSendWatchdogError(100)), "unknown_delivery");
+        assert.equal(classifyPurchaseEmailFailure(smtpErrors.connectionRefused()), "retry");
+        // The low-level classifier is unchanged: it still reports a bad login as a final refusal.
+        assert.equal(classifySmtpFailure(smtpErrors.authFailed()), "rejected");
+    });
+});
+
+describe("a stable Message-ID per order: the duplicate-delivery mitigation", () => {
+    const FROM = "HealthAge <noreply@healthage.example.test>";
+
+    it("is derived from the Shopify order and the purpose only, so it is the same on every attempt", () => {
+        const first = purchaseEmailMessageId("6543210987654", FROM);
+        assert.equal(purchaseEmailMessageId("6543210987654", FROM), first);
+        assert.match(first ?? "", /^<purchase-confirmation\.[0-9a-f]{32}@healthage\.example\.test>$/);
+    });
+
+    it("differs between orders, and contains no order id, email address or name", () => {
+        const a = purchaseEmailMessageId("6543210987654", FROM);
+        const b = purchaseEmailMessageId("6543210987655", FROM);
+        assert.notEqual(a, b);
+        assert.ok(!(a ?? "").includes("6543210987654"));
+    });
+
+    it("takes the domain from a bare address too, and is left out when the sender has no usable domain", () => {
+        assert.match(purchaseEmailMessageId("1", "noreply@healthage.example.test") ?? "", /@healthage\.example\.test>$/);
+        assert.equal(purchaseEmailMessageId("1", "user"), null, "nodemailer then makes its own random id");
+        assert.equal(purchaseEmailMessageId("1", ""), null);
+        assert.equal(purchaseEmailMessageId("", FROM), null);
+    });
+
+    it("is what real nodemailer puts on the wire, identically on a second attempt", async () => {
+        const mutableEnv = env as unknown as { EMAIL_FROM?: string };
+        const before = mutableEnv.EMAIL_FROM;
+        mutableEnv.EMAIL_FROM = FROM;
+        const server = await startFakeSmtpServer();
+        try {
+            const email = { ...EMAIL, shopifyOrderId: "6543210987654" };
+            assert.deepEqual(await attemptSendPurchaseEmail(email, { createTransport: () => loopbackTransport(server.port) }), { ok: true });
+            assert.deepEqual(await attemptSendPurchaseEmail(email, { createTransport: () => loopbackTransport(server.port) }), { ok: true });
+            assert.equal(server.received.length, 2);
+
+            const ids = server.received.map((message) => headerOf(message.body, "Message-ID"));
+            assert.equal(ids[0], purchaseEmailMessageId("6543210987654", FROM));
+            assert.equal(ids[0], ids[1], "a second send of the same order's email carries the same Message-ID");
+        } finally {
+            mutableEnv.EMAIL_FROM = before;
+            await server.close();
+        }
+    });
+
+    it("a send without an order id falls back to nodemailer's own id", async () => {
+        const mutableEnv = env as unknown as { EMAIL_FROM?: string };
+        const before = mutableEnv.EMAIL_FROM;
+        mutableEnv.EMAIL_FROM = FROM;
+        const server = await startFakeSmtpServer();
+        try {
+            await attemptSendPurchaseEmail(EMAIL, { createTransport: () => loopbackTransport(server.port) });
+            assert.doesNotMatch(headerOf(server.received[0]!.body, "Message-ID"), /purchase-confirmation/);
+        } finally {
+            mutableEnv.EMAIL_FROM = before;
+            await server.close();
+        }
     });
 });

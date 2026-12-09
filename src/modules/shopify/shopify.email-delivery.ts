@@ -13,8 +13,15 @@
  *                     greeting timeout, TLS set-up) or the server answered with a temporary 4xx reply
  *   unknown_delivery  the connection broke or went silent mid-session, or our watchdog gave up while sending: the
  *                     server may already hold the message. Never repeated automatically
- *   rejected          the server refused it for good (5xx, bad credentials, bad address) or the email could not be built
+ *   rejected          the server refused it for good (5xx, bad address) or the email could not be built
+ *
+ * One refinement on top of that, for failures that are about OUR configuration rather than the message: a refused login
+ * or a refused sender (`isSmtpConfigurationError`). Both happen before any message data is sent, so repeating is safe, and
+ * an operator can fix the credentials while the email is still waiting. Abandoning on the first bad login would turn one
+ * expired SMTP password into a manual requeue of every purchase made while it was broken.
  */
+import { createHash } from "node:crypto";
+
 import nodemailer from "nodemailer";
 
 import { env } from "@config/env";
@@ -30,14 +37,32 @@ export function getShopifyPurchaseEmailContent(email: ShopifyPurchaseEmailConten
             ios: env.HEALTHAGE_IOS_URL,
             windows: env.HEALTHAGE_WINDOWS_URL,
             macos: env.HEALTHAGE_MACOS_URL,
+            // The web app: shown only when this is set (no published default exists).
+            web: env.HEALTHAGE_WEB_URL,
         },
         supportEmail: env.HEALTHAGE_SUPPORT_EMAIL,
     });
 }
 
 export type ShopifyPurchaseEmailTransport = {
-    sendMail(message: { from: string; to: string; subject: string; text: string; html: string }): Promise<unknown>;
+    sendMail(message: { from: string; to: string; subject: string; text: string; html: string; messageId?: string }): Promise<unknown>;
 };
+
+/**
+ * A Message-ID that is the same on every attempt to send one order's purchase email, derived from the Shopify order id and
+ * the purpose ("purchase confirmation") and nothing personal. It is the cheap mitigation for the one thing SMTP cannot
+ * promise: if the mail server accepted a message and we never learned of it (a crash, a lost database write) and the email is
+ * later sent again, the second copy carries the SAME Message-ID, which mailbox providers (Gmail, for one) use to fold
+ * duplicates into one message. It is a mitigation, not a guarantee: a provider may still show both.
+ *
+ * Returns null when the sender address has no usable domain; nodemailer then makes its own random id.
+ */
+export function purchaseEmailMessageId(shopifyOrderId: string, from: string): string | null {
+    const domain = /@([A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9])>?\s*$/.exec(from.trim())?.[1]?.toLowerCase();
+    if (!domain || !shopifyOrderId) return null;
+    const token = createHash("sha256").update(`shopify-purchase-confirmation:${shopifyOrderId}`).digest("hex").slice(0, 32);
+    return `<purchase-confirmation.${token}@${domain}>`;
+}
 
 export type ShopifyPurchaseEmailSendDeps = {
     /** The SMTP transport. Tests pass a fake or a local one; production uses `createPurchaseSmtpTransport`. */
@@ -139,6 +164,23 @@ export function classifySmtpFailure(error: unknown): SmtpFailureClass {
     return "rejected";
 }
 
+const SMTP_AUTH_REPLY_CODES = new Set([530, 534, 535, 538]);
+
+/**
+ * A refused login or a refused sender: the mail server said no to US (credentials, sender policy), not to the message or
+ * its recipient. Both happen before any message data is sent. nodemailer reports a failed login as code EAUTH, and a refused
+ * sender as the failed command "MAIL FROM". (The Stripe purchase email uses the same rule.)
+ */
+export function isSmtpConfigurationError(error: unknown): boolean {
+    const shape = (error ?? {}) as { code?: unknown; command?: unknown; responseCode?: unknown };
+    return shape.code === "EAUTH" || shape.command === "MAIL FROM" || (typeof shape.responseCode === "number" && SMTP_AUTH_REPLY_CODES.has(shape.responseCode));
+}
+
+/** What the queue does with a failed attempt: `classifySmtpFailure`, except that a configuration problem is worth another try. */
+export function classifyPurchaseEmailFailure(error: unknown): SmtpFailureClass {
+    return isSmtpConfigurationError(error) ? "retry" : classifySmtpFailure(error);
+}
+
 /** Kept for callers that only need the yes/no: is it safe to repeat this attempt? */
 export function isTransientSmtpError(error: unknown): boolean {
     return classifySmtpFailure(error) === "retry";
@@ -211,7 +253,7 @@ function withWatchdog<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 /** Builds and sends the email once. Never throws: the outcome is in the result. */
 export async function attemptSendPurchaseEmail(
-    email: ShopifyPurchaseEmailContent,
+    email: ShopifyPurchaseEmailContent & { readonly shopifyOrderId?: string },
     deps: ShopifyPurchaseEmailSendDeps = {}
 ): Promise<SendAttemptResult> {
     let content: { subject: string; text: string; html: string };
@@ -223,19 +265,22 @@ export async function attemptSendPurchaseEmail(
 
     try {
         const transport = (deps.createTransport ?? createPurchaseSmtpTransport)();
+        const from = env.EMAIL_FROM ?? env.SMTP_USER;
+        const messageId = email.shopifyOrderId ? purchaseEmailMessageId(email.shopifyOrderId, from) : null;
         await withWatchdog(
             transport.sendMail({
-                from: env.EMAIL_FROM ?? env.SMTP_USER,
+                from,
                 to: email.recipientEmail,
                 subject: content.subject,
                 text: content.text,
                 html: content.html,
+                ...(messageId ? { messageId } : {}),
             }),
             deps.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS
         );
         return { ok: true };
     } catch (error) {
-        const failure = classifySmtpFailure(error);
+        const failure = classifyPurchaseEmailFailure(error);
         return { ok: false, stage: "send", failure, transient: failure === "retry", error: summarizeEmailError(error) };
     }
 }

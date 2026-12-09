@@ -36,6 +36,7 @@ import {
     classifySmtpFailure,
     createPurchaseSmtpTransport,
     formatErrorNote,
+    isSmtpConfigurationError,
     maskEmailForLog,
     summarizeEmailError,
     type EmailErrorSummary,
@@ -239,13 +240,9 @@ export function getStripePurchaseEmailContent(email: StripePurchaseEmailContent)
     });
 }
 
-const AUTH_REPLY_CODES = new Set([530, 534, 535, 538]);
-
-/** A refused login or sender. Both happen before any message is sent. */
-export function isSmtpConfigurationError(error: unknown): boolean {
-    const shape = (error ?? {}) as { code?: unknown; command?: unknown; responseCode?: unknown };
-    return shape.code === "EAUTH" || shape.command === "MAIL FROM" || (typeof shape.responseCode === "number" && AUTH_REPLY_CODES.has(shape.responseCode));
-}
+// A refused login or sender (both happen before any message is sent). One rule for both purchase emails: it lives with the
+// shared SMTP plumbing in shopify.email-delivery.ts and is re-exported here so this module's public surface is unchanged.
+export { isSmtpConfigurationError };
 
 export function classifyStripeEmailFailure(error: unknown): SmtpFailureClass {
     return isSmtpConfigurationError(error) ? "retry" : classifySmtpFailure(error);

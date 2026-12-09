@@ -295,6 +295,22 @@ describe("email design system: helpers", () => {
         }
     });
 
+    it("buildStoreLinks adds the web app LAST and only when asked, so no other email changes; its button says 'open', not 'download'", () => {
+        const without = buildStoreLinks({ android: "https://a.test", ios: "https://i.test", windows: "https://w.test", macos: "https://m.test" });
+        assert.ok(!without.some((link) => link.label === "Web"), "no web link unless one is passed");
+
+        const withWeb = buildStoreLinks({ web: "https://app.test/", macos: "https://m.test", android: "https://a.test" });
+        assert.deepEqual(withWeb.map((link) => link.label), ["Android", "macOS", "Web"]);
+        assert.equal(withWeb[2]?.buttonLabel, "Open the HealthAge web app");
+        assert.equal(withWeb[0]?.buttonLabel, undefined, "the other platforms keep 'Download for <platform>'");
+
+        assert.deepEqual(buildStoreLinks({ web: "   " }), []);
+        assert.deepEqual(buildStoreLinks({ web: null }), []);
+        for (const bad of ["javascript:alert(1)", "https://x.test/<b>", "ftp://x.test"]) {
+            assert.throws(() => buildStoreLinks({ web: bad }), /the Web link is not a plain http\(s\) URL/, bad);
+        }
+    });
+
     it("isSafeHttpUrl and isMailbox accept ordinary values and reject anything that could break out of an attribute", () => {
         assert.equal(isSafeHttpUrl("https://example.com/a?b=1&c=2"), true);
         assert.equal(isSafeHttpUrl("javascript:alert(1)"), false);

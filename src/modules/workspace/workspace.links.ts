@@ -1,15 +1,22 @@
 /**
+ * The public HealthAge website (the production host the released apps already call, see Healthapp/eas.json). Shown in the
+ * support section of the purchase emails. Defined once, here, like every other customer-facing address.
+ */
+export const HEALTHAGE_WEBSITE_URL = "https://healthage.healthexporesources.com/";
+
+/**
  * Customer-facing link to the HealthAge Admin / Workspace Admin portal.
  *
  * Every workspace invitation, organization welcome and Shopify owner-welcome
  * email tells the recipient to visit this address. It is defined once, here, so
- * the several copies of the invite template cannot drift apart again.
+ * the several copies of the invite template cannot drift apart again. The portal is
+ * served from the root of the website, so today it is the same address.
  *
  * Pure on purpose: no env, no SMTP, nothing to set up before importing it.
  *
  * (Replaces the retired Vercel address for the old workspace-admin page.)
  */
-export const WORKSPACE_ADMIN_URL = "https://healthage.healthexporesources.com/";
+export const WORKSPACE_ADMIN_URL = HEALTHAGE_WEBSITE_URL;
 
 /**
  * Where customers download the HealthAge app. Used by the workspace invitation emails (and mirrored,
