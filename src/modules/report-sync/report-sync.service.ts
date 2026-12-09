@@ -224,6 +224,26 @@ async function findRelationship(tx: DB, userId: string, reportId: string, groupI
     return row ?? null;
 }
 
+/**
+ * Whether `row` already holds exactly the report this create would make. The client-supplied createdAt is not part of
+ * the comparison: the same assessment sent again later carries a later one.
+ */
+function reportHoldsCreateContent(
+    row: SelectHealthReport,
+    mutation: Extract<SyncMutation, { type: "report.create" }>
+): boolean {
+    const same = (left: unknown, right: unknown) =>
+        JSON.stringify(canonicalize(left)) === JSON.stringify(canonicalize(right));
+    return (
+        row.userName === mutation.userName &&
+        (row.userEmail ?? null) === (mutation.userEmail ?? null) &&
+        row.title === mutation.title &&
+        row.reportDate === mutation.date &&
+        same(row.answers, mutation.answers) &&
+        same(row.reportData, mutation.reportData)
+    );
+}
+
 async function createReport(tx: DB, userId: string, mutation: Extract<SyncMutation, { type: "report.create" }>) {
     const existing = await findReport(tx, userId, mutation.id);
     if (existing) {
@@ -581,6 +601,23 @@ export async function applySyncMutations(
                 }
                 results.push({ ...(receipt.result as MutationResult), replayed: true });
                 continue;
+            }
+
+            if (mutation.type === "report.create") {
+                // The same report sent again under a NEW mutationId (a client that lost its outbox or its receipt
+                // and queued the create anew). The record id is the client's identity of one assessment, so the
+                // primary key already allows a single row; answer as the original create would have been answered
+                // instead of failing the whole batch with a conflict. It writes no receipt: receipts are what the
+                // free daily allowance counts, and a repeat is not a second assessment. A DIFFERENT report under an
+                // id that is taken (or a deleted one) still falls through to createReport's conflict.
+                const existing = await findReport(tx, userId, mutation.id);
+                if (existing && !existing.deletedAt && reportHoldsCreateContent(existing, mutation)) {
+                    results.push({
+                        ...mutationResult(mutation, existing.id, existing.version, existing.syncSequence, false),
+                        replayed: true,
+                    });
+                    continue;
+                }
             }
 
             if (mutation.type === "report.create" && !authorization.unlimitedReportCreation) {

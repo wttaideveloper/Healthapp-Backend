@@ -116,6 +116,8 @@ Successful mutation responses contain small synchronization metadata:
 
 Retrying the exact request with the same `mutationId` returns the same result with `replayed: true`. Reusing that UUID for different content returns `409 CONFLICT`.
 
+A report's `id` is the client's identity of one assessment (the app derives it from the assessment session), and `(user_id, id)` is the table's primary key, so an account can hold one row per assessment. Sending `report.create` again for an id that already holds **exactly the same report** (same name, email, title, answers, report data and date; `createdAt` is ignored) under a **new** `mutationId` is answered as already applied (`replayed: true`, the existing version) instead of `409`. No receipt is written for it, so it does not count against the free plan's three-creates-per-UTC-day allowance. A create whose content differs from the existing report, or that reuses the id of a deleted report, still returns `409 CONFLICT`.
+
 ### Update and delete examples
 
 ```json
