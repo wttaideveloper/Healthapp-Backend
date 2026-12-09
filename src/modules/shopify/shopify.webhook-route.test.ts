@@ -37,18 +37,39 @@ async function buildWebhookApp() {
     });
 
     await app.register(shopifyRoutes, { prefix: "/api/v1/shopify" });
-    await app.register(shopifyOrderPaidWebhookRoutes, { prefix: "/shopify/webhooks" });
+    await app.register(shopifyOrderPaidWebhookRoutes, { prefix: "/api/v1/shopify/webhooks" });
     await app.ready();
     return app;
 }
 
 describe("Shopify webhook HTTP routes", () => {
-    it("POST /shopify/webhooks/order-paid rejects invalid HMAC with 401", async () => {
+    it("POST /api/v1/shopify/webhooks/order-paid is registered and rejects a missing HMAC with 401", async () => {
         const app = await buildWebhookApp();
         try {
             const response = await app.inject({
                 method: "POST",
-                url: "/shopify/webhooks/order-paid",
+                url: "/api/v1/shopify/webhooks/order-paid",
+                headers: {
+                    "content-type": "application/json",
+                    "x-shopify-topic": "orders/paid",
+                    "x-shopify-webhook-id": "wh_missing_hmac",
+                    "x-shopify-shop-domain": "qfiprz-kw.myshopify.com",
+                },
+                payload: BODY,
+            });
+
+            assert.equal(response.statusCode, 401);
+        } finally {
+            await app.close();
+        }
+    });
+
+    it("POST /api/v1/shopify/webhooks/order-paid rejects invalid HMAC with 401", async () => {
+        const app = await buildWebhookApp();
+        try {
+            const response = await app.inject({
+                method: "POST",
+                url: "/api/v1/shopify/webhooks/order-paid",
                 headers: {
                     "content-type": "application/json",
                     "x-shopify-hmac-sha256": "invalid",
@@ -65,12 +86,12 @@ describe("Shopify webhook HTTP routes", () => {
         }
     });
 
-    it("POST /shopify/webhooks/order-paid accepts a valid HMAC and returns 200", async () => {
+    it("POST /api/v1/shopify/webhooks/order-paid verifies the raw body and accepts a valid HMAC", async () => {
         const app = await buildWebhookApp();
         try {
             const response = await app.inject({
                 method: "POST",
-                url: "/shopify/webhooks/order-paid",
+                url: "/api/v1/shopify/webhooks/order-paid",
                 headers: {
                     "content-type": "application/json",
                     "x-shopify-hmac-sha256": sign(BODY),
@@ -88,12 +109,12 @@ describe("Shopify webhook HTTP routes", () => {
         }
     });
 
-    it("POST /shopify/webhooks/order-paid defaults missing topic to orders/paid", async () => {
+    it("POST /api/v1/shopify/webhooks/order-paid defaults missing topic to orders/paid", async () => {
         const app = await buildWebhookApp();
         try {
             const response = await app.inject({
                 method: "POST",
-                url: "/shopify/webhooks/order-paid",
+                url: "/api/v1/shopify/webhooks/order-paid",
                 headers: {
                     "content-type": "application/json",
                     "x-shopify-hmac-sha256": sign(BODY),
@@ -144,8 +165,8 @@ describe("Shopify webhook HTTP routes", () => {
                 "x-shopify-shop-domain": "qfiprz-kw.myshopify.com",
             };
 
-            const first = await app.inject({ method: "POST", url: "/shopify/webhooks/order-paid", headers, payload: BODY });
-            const second = await app.inject({ method: "POST", url: "/shopify/webhooks/order-paid", headers, payload: BODY });
+            const first = await app.inject({ method: "POST", url: "/api/v1/shopify/webhooks/order-paid", headers, payload: BODY });
+            const second = await app.inject({ method: "POST", url: "/api/v1/shopify/webhooks/order-paid", headers, payload: BODY });
 
             assert.equal(first.statusCode, 200);
             assert.equal(second.statusCode, 200);

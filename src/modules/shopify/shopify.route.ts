@@ -136,7 +136,7 @@ export const shopifyRoutes: FastifyPluginAsyncZod<ShopifyRouteOptions> = async (
 
 /**
  * Shopify-configured order-paid webhook:
- * POST /shopify/webhooks/order-paid
+ * POST /api/v1/shopify/webhooks/order-paid
  */
 export const shopifyOrderPaidWebhookRoutes: FastifyPluginAsyncZod<ShopifyRouteOptions> = async (app, opts) => {
     app.post(

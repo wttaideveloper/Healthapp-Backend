@@ -769,7 +769,7 @@ describe("the webhook route: signature, commit, then email in the background", (
         app.decorate("db", database.db);
         const emailDeps = { createTransport: smtp.createTransport };
         await app.register(shopifyRoutes, { prefix: "/api/v1/shopify", emailDeps });
-        await app.register(shopifyOrderPaidWebhookRoutes, { prefix: "/shopify/webhooks", emailDeps });
+        await app.register(shopifyOrderPaidWebhookRoutes, { prefix: "/api/v1/shopify/webhooks", emailDeps });
         await app.ready();
         return app;
     }
@@ -778,7 +778,7 @@ describe("the webhook route: signature, commit, then email in the background", (
         const body = JSON.stringify(input.payload);
         return app.inject({
             method: "POST",
-            url: input.url ?? "/shopify/webhooks/order-paid",
+            url: input.url ?? "/api/v1/shopify/webhooks/order-paid",
             headers: {
                 "content-type": "application/json",
                 "x-shopify-hmac-sha256": input.signature ?? sign(body),

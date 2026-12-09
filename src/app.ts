@@ -118,7 +118,7 @@ export async function buildApp(): Promise<FastifyInstance> {
                 path === "/api/v1/stripe/webhook" ||
                 path === "/api/v1/revenuecat/webhook" ||
                 path === "/api/v1/shopify/webhook" ||
-                path === "/shopify/webhooks/order-paid" ||
+                path === "/api/v1/shopify/webhooks/order-paid" ||
                 path.startsWith("/api/v1/health")
             );
         },
@@ -166,7 +166,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     typedApp.register(stripeRoutes, { prefix: "/api/v1/stripe" });
     typedApp.register(revenueCatWebhookRoutes, { prefix: "/api/v1/revenuecat" });
     typedApp.register(shopifyRoutes, { prefix: "/api/v1/shopify" });
-    typedApp.register(shopifyOrderPaidWebhookRoutes, { prefix: "/shopify/webhooks" });
+    typedApp.register(shopifyOrderPaidWebhookRoutes, { prefix: "/api/v1/shopify/webhooks" });
     typedApp.register(adminUserRoutes, { prefix: "/api/v1/admin" });
     typedApp.register(adminWorkspaceRoutes, { prefix: "/api/v1/admin" });
     typedApp.register(auditRoutes, { prefix: "/api/v1/admin" });
